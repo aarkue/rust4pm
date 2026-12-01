@@ -202,3 +202,7 @@ required-features = ["ocel-duckdb"]
 [[example]]
 name = "ocel_dataset_crosscheck"
 required-features = ["ocel-bundle-parquet"]
+
+[[bench]]
+name = "est_miner"
+harness = false

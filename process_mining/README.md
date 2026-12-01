@@ -43,7 +43,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 The library is organized into the following main modules:
 
 - **`core`**: Fundamental data structures (e.g., `EventLog`, `OCEL`, `PetriNet`) and I/O traits.
-- **`discovery`**: Algorithms for discovering process models from event data (e.g., Alpha+++, Inductive Miner, DFG, OC-DECLARE).
+- **`discovery`**: Algorithms for discovering process models from event data (e.g., Alpha+++, Inductive Miner, eST-Miner, DFG, OC-DECLARE).
 - **`conformance`**: Techniques for checking conformance between data and models (e.g., alignments, escaping-edges precision, token-based replay).
 - **`analysis`**: Statistics and views on event data (e.g., dotted charts, object attribute changes, path schemas).
 - **`visualization`**: Layouts and SVG drawings of models (feature `visualization`).
@@ -55,7 +55,7 @@ The library is organized into the following main modules:
 You can find various usage examples in the [`examples/`](https://github.com/aarkue/rust4pm/tree/main/process_mining/examples) directory, covering:
 - Importing and analyzing XES event logs (`event_log_stats.rs`)
 - Working with OCEL 2.0 data (`ocel_stats.rs`)
-- Process discovery (`process_discovery.rs`, `inductive_miner.rs`, `oc_declare.rs`)
+- Process discovery (`process_discovery.rs`, `inductive_miner.rs`, `est_miner.rs`, `oc_declare.rs`)
 - Alignments and fitness (`calculate_alignments.rs`)
 - Exporting to `DuckDB` (`ocel_duckdb_export.rs`, `ocel_stream_to_duckdb.rs`)
 
@@ -77,6 +77,7 @@ For more details, see the [Examples README](https://github.com/aarkue/rust4pm/bl
   - Directly-Follows Graphs (DFG)
   - Alpha Miner
   - Inductive Miner (IM, `IMf`, `IMa` and the DFG variants `IMd` and `IMfd`)
+  - eST-Miner and eST² Miner for partially ordered traces (candidate tree traversal with avgFOI ordering, combined fitness, sigmoid delta place selection, ETC-precision guided composition, replay-based implicit place removal, parallel place evaluation)
   - Object-Centric DFG
   - Object-Centric Petri Nets
   - OC-DECLARE Constraints with Synchronization

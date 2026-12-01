@@ -19,6 +19,11 @@ This folder contains example usages of the `process_mining` crate.
   cargo run --release --example inductive_miner -- <path_to_log.xes> [noise threshold] [output.pnml]
   ```
 
+- **`est_miner.rs`**: Discovers a Petri net with the eST-Miner (noise threshold, maximal place size, optional delta place selection and ETC-precision guided composition), optionally exporting it as PNML.
+  ```bash
+  cargo run --release --example est_miner -- <path_to_log.xes> [tau] [max_depth] [output.pnml] [--dfs] [--delta] [--etc] [--sequential]
+  ```
+
 - **`petri_net_import_export.rs`**: Imports a Petri net from PNML, prints stats, and exports it again.
   ```bash
   cargo run --example petri_net_import_export -- <input_model.pnml> <output_model.pnml>

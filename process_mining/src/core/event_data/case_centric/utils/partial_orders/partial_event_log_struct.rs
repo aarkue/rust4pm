@@ -222,6 +222,16 @@ impl PartialOrderEventLog {
         }
     }
 
+    /// The [`PartialOrderTrace`]s of the log
+    pub fn traces(&self) -> &[PartialOrderTrace] {
+        &self.partial_order_traces
+    }
+
+    /// The [`PartialOrderTrace`]s of the log, mutably
+    pub fn traces_mut(&mut self) -> &mut Vec<PartialOrderTrace> {
+        &mut self.partial_order_traces
+    }
+
     /// Adds a trace to the list of [`PartialOrderTrace`]s.
     pub fn add_trace(&mut self, trace: &PartialOrderTrace) {
         self.partial_order_traces.push(trace.clone());
