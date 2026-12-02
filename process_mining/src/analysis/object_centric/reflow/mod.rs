@@ -1,25 +1,22 @@
 //! Reflow: preprocessing object-centric event data based on relationships and behavior.
 //!
 //! Object-centric discovery reads every event-to-object participation as control flow, so a
-//! customer or an employee named by most events adds arcs to every model. Reflow decides per
+//! customer or an employee involved in most events adds arcs to every model. Reflow decides per
 //! cell, i.e., per pair of an activity and an object type, whether its participations flow:
 //!
-//! - **flow**: the participations contribute arcs;
+//! - **flow**: the participations contribute arcs.
 //! - **implied**: a flow cell at the same activity determines the participations through the
-//!   object schema, e.g., the products of the items of an order;
+//!   object schema, e.g., the products of the items of an order.
 //! - **involved**: the type takes part without contributing arcs.
 //!
 //! A cell leaves the flow only if every fact the [`Abstraction`] extracts (by default, which
-//! activity precedes which for an object type) stays visible or entailed, and among such flow
-//! layers [`reflow`] searches one with few directly-follows arcs.
+//! activity precedes which for an object type) stays visible or entailed. Among such flow layers,
+//! [`reflow`] searches for one with few directly-follows arcs.
 //!
-//! The output is a tagged OCEL: the input log with the event-to-object qualifiers of the non-flow
-//! participations prefixed by [`NON_FLOW_PREFIX`] (`!`). It is an ordinary OCEL 2.0 log.
-//! Discovery reads its [`flow_projection`] (or [`ReflowResult::flow_log`], without the tagged
-//! log), every other analysis its [`full_projection`], and
-//! [`reflow_from_tagged`] recomputes which non-flow cells are implied from the tagged log
-//! alone. [`ReflowResult::annotated_ocpn`] discovers an object-centric Petri net from the flow
-//! projection and annotates its transitions with the non-flow cells.
+//! The output is a tagged OCEL, an ordinary OCEL 2.0 log whose non-flow event-to-object
+//! qualifiers carry the prefix [`NON_FLOW_PREFIX`] (`!`). Discovery reads its
+//! [`flow_projection`], other analyses its [`full_projection`]. [`reflow_from_tagged`] recovers
+//! the cell states from the tagged log alone.
 //!
 //! | qualifier | participation |
 //! |---|---|
@@ -48,6 +45,7 @@
 mod abstraction;
 mod expansion;
 mod grid;
+mod links;
 mod log;
 mod ocpn;
 mod schema;
@@ -70,9 +68,11 @@ use crate::core::event_data::object_centric::{
 use crate::utils::control::{Cancelled, Control};
 
 pub use abstraction::{
-    Abstraction, AbstractionInput, AbstractionKind, Entailment, Fact, FactKind, OrderingAbstraction,
+    Abstraction, AbstractionInput, AbstractionKind, Entailment, Fact, FactKind,
+    OrderingAbstraction, Step,
 };
 pub use grid::{QualifiedRelation, Reconstruction, ReconstructionVia};
+pub use links::Composition;
 #[cfg(feature = "visualization")]
 pub use ocpn::AnnotatedOcpnDrawing;
 pub use ocpn::{
@@ -96,9 +96,8 @@ pub enum SearchStrategy {
     /// Cover and prune from two seeds, repair both, and keep the layer with fewer arcs.
     #[default]
     Heuristic,
-    /// The preserving layer with the fewest arcs among those the repair phase adds nothing to,
-    /// by branch and bound over the types that show a fact or order a pair, seeded with the
-    /// heuristic layer. Falls back to that layer when the work limit is reached.
+    /// Branch and bound for the repaired, preserving layer with the fewest arcs, seeded with the
+    /// heuristic layer. Falls back to that layer at the work limit.
     Exact,
 }
 
@@ -109,8 +108,7 @@ pub struct ReflowOptions {
     /// Share of an activity's events at which a reconstruction must give exactly the recorded
     /// objects for a cell to count as determined.
     pub theta: f64,
-    /// Also consider unrecorded cells that a relation of the object schema admits (the
-    /// expansion case). Off by default: the result then only tags the log.
+    /// Also consider unrecorded cells that a relation of the object schema admits.
     pub expand: bool,
     /// Share of an expanded cell's participations that must fall inside the recorded lifetime
     /// of their object.
@@ -119,9 +117,9 @@ pub struct ReflowOptions {
     pub abstraction: AbstractionKind,
     /// How the flow layer is searched.
     pub search: SearchStrategy,
-    /// Most work before expansion is skipped and the search stops early, in units of roughly a
-    /// nanosecond, counted from the operations done so the outcome does not depend on the
-    /// machine. The result is preserving either way and reports [`ReflowStats::limit_reached`].
+    /// Work limit for expansion and search, counted from operations and scaled to roughly
+    /// nanoseconds, so the outcome does not depend on the machine. The result is preserving
+    /// either way.
     pub max_work: u64,
 }
 
@@ -133,7 +131,7 @@ impl Default for ReflowOptions {
             lifetime_share: 0.95,
             abstraction: AbstractionKind::Ordering,
             search: SearchStrategy::Heuristic,
-            max_work: 250_000_000,
+            max_work: 2_500_000_000,
         }
     }
 }
@@ -178,12 +176,10 @@ pub struct ReflowCell {
     pub recorded: bool,
     /// The cell's participations (distinct event and object pairs).
     pub participations: usize,
-    /// The fewest distinct objects of the type an event of the activity has, `0` if some event
-    /// has none. A recorded cell counts the recorded participations, so a tagged log gives the
-    /// counts of its source log, and an added cell those expansion adds.
+    /// The fewest distinct objects of the type per event of the activity. A recorded cell counts
+    /// the recorded participations, an added cell the added ones.
     pub min_objects: usize,
-    /// The most distinct objects of the type an event of the activity has, counted as for
-    /// [`Self::min_objects`].
+    /// The most distinct objects of the type per event of the activity.
     pub max_objects: usize,
     /// For an implied cell, what determines it.
     pub determined_by: Option<Determination>,
@@ -215,6 +211,12 @@ pub struct ReflowStats {
     pub work: u64,
     /// Whether the work limit stopped the search or expansion early.
     pub limit_reached: bool,
+    /// Facts the flow layer entails, all of them for a preserving layer.
+    #[serde(default)]
+    pub entailed: usize,
+    /// Paths counted as not entailing because one step reached too many events.
+    #[serde(default)]
+    pub capped_paths: usize,
     /// Unrecorded cells a relation writes, admitted or not.
     pub expansion_candidates: usize,
 }
@@ -271,8 +273,8 @@ pub struct ReflowResult {
     /// Sizes and how the search went.
     pub stats: ReflowStats,
     grid: Vec<ActivityGrid>,
-    /// The orderings `(object type, a, b)` the repair phase reads.
-    orderings: Vec<(usize, usize, usize)>,
+    /// The facts `(object type, a, b)` the repair phase reads, by the cells they need.
+    stated: Vec<(usize, usize, usize)>,
     added: Vec<AddedCell>,
     /// Activity sequences per object type, for the arcs of a flow layer.
     variants: Vec<(usize, Vec<usize>)>,
@@ -288,7 +290,8 @@ impl<'de> Deserialize<'de> for ReflowResult {
             cells: Vec<ReflowCell>,
             stats: ReflowStats,
             grid: Vec<ActivityGrid>,
-            orderings: Vec<(usize, usize, usize)>,
+            #[serde(alias = "orderings")]
+            stated: Vec<(usize, usize, usize)>,
             added: Vec<AddedCell>,
             variants: Vec<(usize, Vec<usize>)>,
         }
@@ -299,7 +302,7 @@ impl<'de> Deserialize<'de> for ReflowResult {
             cells: u.cells,
             stats: u.stats,
             grid: u.grid,
-            orderings: u.orderings,
+            stated: u.stated,
             added: u.added,
             variants: u.variants,
         };
@@ -349,24 +352,13 @@ pub fn reflow(
     ctl: &Control<'_>,
 ) -> Result<ReflowResult, Cancelled> {
     let abstraction = options.abstraction.abstraction();
-    let facts_are_orderings = options.abstraction.facts_are_orderings();
-    run(
-        ocel,
-        options,
-        abstraction.as_ref(),
-        facts_are_orderings,
-        ctl,
-    )
+    run(ocel, options, abstraction.as_ref(), ctl)
 }
 
 /// Read the flow layer off a tagged log and annotate it.
 ///
-/// The object schema is discovered from the full projection, so nothing but the tagged log
-/// is needed. A recorded cell flows if one of its participations flows. Only
-/// [`ReflowOptions::theta`] and [`ReflowOptions::abstraction`] are read, and the repair
-/// phase adds no cell.
-///
-/// Reports progress in the stage `"Building activity grid"`, as [`reflow`].
+/// A recorded cell flows if one of its participations flows. Only [`ReflowOptions::theta`] and
+/// [`ReflowOptions::abstraction`] are read. Reports progress as [`reflow`].
 #[controlled]
 #[register_binding(returns_handle)]
 pub fn reflow_from_tagged(
@@ -386,10 +378,9 @@ pub fn reflow_with(
     abstraction: &dyn Abstraction,
     ctl: &Control<'_>,
 ) -> Result<ReflowResult, Cancelled> {
-    run(locel, options, abstraction, false, ctl)
+    run(locel, options, abstraction, ctl)
 }
 
-/// What every entry point derives from the log before deciding the flow layer.
 struct Prepared {
     view: LogView,
     schema: Schema,
@@ -439,19 +430,19 @@ fn facts_over(
     facts
 }
 
-fn orderings_of(facts: &[Fact]) -> Vec<(usize, usize, usize)> {
+fn stated_of(facts: &[Fact]) -> Vec<(usize, usize, usize)> {
     facts
         .iter()
-        .filter(|f| f.kind == FactKind::ORDER)
         .map(|f| (f.object_type, f.activities[0], f.activities[1]))
         .collect()
 }
 
-fn ordering_facts(orderings: &[(usize, usize, usize)]) -> Vec<Fact> {
-    orderings
+/// The repair phase reads only the cells of a fact, so the kind is a placeholder.
+fn stated_facts(stated: &[(usize, usize, usize)]) -> Vec<Fact> {
+    stated
         .iter()
         .map(|(t, a, b)| Fact {
-            kind: FactKind::ORDER,
+            kind: FactKind("stated"),
             object_type: *t,
             activities: [*a, *b],
         })
@@ -465,11 +456,9 @@ fn recorded_cells_of(grid: &[ActivityGrid]) -> HashSet<Cell> {
         .collect()
 }
 
-/// What the traces show over a set of candidate cells.
 struct Observed {
     facts: Vec<Fact>,
-    /// The orderings the repair phase reads.
-    orderings: Vec<(usize, usize, usize)>,
+    stated: Vec<(usize, usize, usize)>,
     variants: Variants,
 }
 
@@ -478,20 +467,14 @@ fn observe(
     view: &LogView,
     locel: &SlimLinkedOCEL,
     abstraction: &dyn Abstraction,
-    facts_are_orderings: bool,
     candidates: &HashSet<Cell>,
     written: &[(u32, u32)],
 ) -> Observed {
     let traces = Traces::build(view, locel, written, None);
     let facts = facts_over(abstraction, view, &traces, candidates);
-    let orderings = if facts_are_orderings {
-        orderings_of(&facts)
-    } else {
-        orderings_of(&facts_over(&OrderingAbstraction, view, &traces, candidates))
-    };
     Observed {
+        stated: stated_of(&facts),
         facts,
-        orderings,
         variants: Variants::build(view, &traces),
     }
 }
@@ -500,20 +483,13 @@ fn run(
     locel: &SlimLinkedOCEL,
     options: &ReflowOptions,
     abstraction: &dyn Abstraction,
-    facts_are_orderings: bool,
     ctl: &Control<'_>,
 ) -> Result<ReflowResult, Cancelled> {
     let p = prepare(locel, options.theta, ctl)?;
+    let by_act = links::ByActivity::build(&p.view);
     let recorded_cells: HashSet<Cell> = p.recorded.keys().copied().collect();
     let observe_with = |candidates: &HashSet<Cell>, written: &[(u32, u32)]| {
-        observe(
-            &p.view,
-            locel,
-            abstraction,
-            facts_are_orderings,
-            candidates,
-            written,
-        )
+        observe(&p.view, locel, abstraction, candidates, written)
     };
     let mut budget = Budget::new(options.max_work, ctl);
 
@@ -523,14 +499,14 @@ fn run(
     if options.expand {
         let seen = observe_with(&recorded_cells, &[]);
         ctl.check()?;
-        let entailment = abstraction.entailment(&seen.facts, p.view.activities.len());
         let expansion = expansion::expand(
             &p.view,
+            &by_act,
             locel,
             &p.schema,
             &p.recorded,
             abstraction,
-            entailment.as_ref(),
+            &seen.facts,
             options.lifetime_share,
             options.max_work,
             ctl,
@@ -545,15 +521,15 @@ fn run(
         recorded = Some(seen);
     }
 
+    let written: Vec<(u32, u32)> = admitted
+        .iter()
+        .flat_map(|a| a.tuples.iter().copied())
+        .collect();
     let observed = match recorded {
         Some(seen) if admitted.is_empty() => seen,
         _ => {
             let mut candidates = recorded_cells;
             candidates.extend(admitted.iter().map(|a| a.cell));
-            let written: Vec<(u32, u32)> = admitted
-                .iter()
-                .flat_map(|a| a.tuples.iter().copied())
-                .collect();
             observe_with(&candidates, &written)
         }
     };
@@ -563,11 +539,15 @@ fn run(
         cost.insert(a.cell, a.tuples.len());
     }
 
+    let links = links::Links::new(
+        links::Participations::new(&p.view, &by_act, &written),
+        &observed.facts,
+        abstraction,
+    );
     let objects_per_type = p.view.objects_per_type();
-    let orderings = ordering_facts(&observed.orderings);
     let input = SearchInput {
         facts: &observed.facts,
-        abstraction,
+        entails: &links,
         cost: &cost,
         recorded: &p.recorded,
         objects_per_type: &objects_per_type,
@@ -576,7 +556,6 @@ fn run(
         n_acts: p.view.activities.len(),
         variants: &observed.variants,
         grid: &p.grid,
-        orderings: &orderings,
     };
     budget.poll();
     let mut layer: Layer = search::heuristic(&input, &mut budget);
@@ -588,6 +567,8 @@ fn run(
     ctl.check()?;
     stats.seed = Some(layer.seed);
     stats.repaired = layer.repaired;
+    stats.entailed = layer.entailed;
+    stats.capped_paths = *links.capped.borrow();
     stats.work = budget.used;
     stats.limit_reached |= budget.hit;
 
@@ -621,14 +602,7 @@ fn read_tagged(
     candidates.extend(added_tuples.keys().copied());
     let written: Vec<(u32, u32)> = p.view.added.iter().map(|(e, o, _)| (*e, *o)).collect();
     let abstraction = options.abstraction.abstraction();
-    let observed = observe(
-        &p.view,
-        tagged,
-        abstraction.as_ref(),
-        options.abstraction.facts_are_orderings(),
-        &candidates,
-        &written,
-    );
+    let observed = observe(&p.view, tagged, abstraction.as_ref(), &candidates, &written);
     ctl.check()?;
 
     let mut flow: HashSet<Cell> = p
@@ -658,8 +632,6 @@ fn read_tagged(
 }
 
 impl ReflowResult {
-    /// Whether every index into the activities and object types is in range, and every grid
-    /// row has one entry per present type (`recon` one per pair).
     fn check_indices(&self) -> Result<(), String> {
         let (n_acts, n_types) = (self.activities.len(), self.object_types.len());
         if self.grid.len() != n_acts {
@@ -680,11 +652,11 @@ impl ReflowResult {
         }
         let cell_ok = |(a, t): Cell| a < n_acts && t < n_types;
         if let Some(o) = self
-            .orderings
+            .stated
             .iter()
             .find(|(t, a, b)| !cell_ok((*a, *t)) || !cell_ok((*b, *t)))
         {
-            return out_of_range(&format!("ordering {o:?}"));
+            return out_of_range(&format!("stated fact {o:?}"));
         }
         if let Some(c) = self.added.iter().find(|c| !cell_ok(c.cell)) {
             return out_of_range(&format!("added cell {:?}", c.cell));
@@ -699,7 +671,6 @@ impl ReflowResult {
         Ok(())
     }
 
-    /// The result of a prepared log under `flow`.
     fn assemble(
         p: Prepared,
         observed: Observed,
@@ -714,7 +685,7 @@ impl ReflowResult {
             cells: Vec::new(),
             stats,
             grid: p.grid,
-            orderings: observed.orderings,
+            stated: observed.stated,
             added,
             variants: observed.variants.variants,
         };
@@ -725,9 +696,8 @@ impl ReflowResult {
 
     /// The same log under another flow layer, e.g., one an analyst edited.
     ///
-    /// The repair phase adds the cells it needs for every recorded cell of an ordering to flow
-    /// or be determined. It does not restore entailment, so the result is preserving if `flow`
-    /// is. Every cell must be recorded or admitted by expansion.
+    /// The repair phase adds cells until every recorded cell a fact needs flows or is
+    /// determined. It does not restore entailment, so the result is preserving only if `flow` is.
     pub fn with_flow_layer<A: AsRef<str>, T: AsRef<str>>(
         &self,
         flow: impl IntoIterator<Item = (A, T)>,
@@ -771,17 +741,13 @@ impl ReflowResult {
             .find(|c| c.activity == activity && c.object_type == object_type)
     }
 
-    /// Tag `locel`: the participations of non-flow cells get the
-    /// [`NON_FLOW_PREFIX`], and those of added cells are added with the [`ADDED_QUALIFIER`].
-    ///
-    /// `locel` is the log this result was computed from, or a log with the same names and ids.
-    /// Tags it already carries are replaced.
+    /// Tag `locel`, a log with the names and ids of the one this result was computed from. Tags
+    /// it already carries are replaced.
     pub fn tag(&self, locel: &SlimLinkedOCEL) -> SlimLinkedOCEL {
         self.tag_log(locel, false)
     }
 
-    /// The flow projection of [`Self::tag`] (what discovery reads), without the tagged log in
-    /// between: equal to `flow_projection(&self.tag(locel))`.
+    /// Equal to `flow_projection(&self.tag(locel))`, without building the tagged log.
     pub fn flow_log(&self, locel: &SlimLinkedOCEL) -> SlimLinkedOCEL {
         self.tag_log(locel, true)
     }
@@ -823,12 +789,11 @@ impl ReflowResult {
         log::count_arcs(&self.variants, |c| flow.contains(&c))
     }
 
-    /// Repair `flow` and count the added cells if asked, then derive every cell's state and the
-    /// counts. Only an edited layer needs the repair: the searches give repaired layers.
+    /// Only an edited layer needs `repair`, as the searches return repaired layers.
     fn settle(&mut self, mut flow: HashSet<Cell>, repair: bool) {
         if repair {
-            let orderings = ordering_facts(&self.orderings);
-            self.stats.repaired = search::repair(&self.grid, &orderings, &mut flow);
+            let facts = stated_facts(&self.stated);
+            self.stats.repaired = search::repair(&self.grid, &facts, &mut flow);
         }
         let mut cells = Vec::new();
         for (a, here) in self.grid.iter().enumerate() {
@@ -887,3 +852,69 @@ impl ReflowResult {
 
 #[cfg(test)]
 mod tests;
+
+/// The facts of a log under an abstraction, and which of them a flow layer makes visible and
+/// entails, from [`linked_check`].
+#[derive(Debug, Clone)]
+pub struct LinkedCheck {
+    /// The facts over the recorded cells and the cells of added participations, sorted.
+    pub facts: Vec<Fact>,
+    /// Per fact, whether the flow layer keeps all its cells.
+    pub visible: Vec<bool>,
+    /// Per fact, whether the facts visible in the flow layer entail it.
+    pub entailed: Vec<bool>,
+    /// Paths counted as not entailing because one step reached too many events.
+    pub capped: usize,
+}
+
+/// Check a flow layer, as `(activity, object type)` indices into the sorted names, against the
+/// facts of `abstraction` over the log, including participations a tagged log marks as added.
+pub fn linked_check(
+    locel: &SlimLinkedOCEL,
+    abstraction: &dyn Abstraction,
+    flow: &HashSet<(usize, usize)>,
+) -> LinkedCheck {
+    let view = LogView::new(locel);
+    let by_act = links::ByActivity::build(&view);
+    let written: Vec<(u32, u32)> = view.added.iter().map(|(e, o, _)| (*e, *o)).collect();
+    let mut cells: HashSet<Cell> = HashSet::new();
+    for e in 0..view.n_events() as u32 {
+        let a = view.ev_act[e as usize];
+        cells.extend(
+            view.objects(e)
+                .iter()
+                .map(|o| (a, view.ob_type[*o as usize])),
+        );
+    }
+    cells.extend(
+        written
+            .iter()
+            .map(|(e, o)| (view.ev_act[*e as usize], view.ob_type[*o as usize])),
+    );
+    let traces = Traces::build(&view, locel, &written, None);
+    let facts = facts_over(abstraction, &view, &traces, &cells);
+    let l = links::Links::new(
+        links::Participations::new(&view, &by_act, &written),
+        &facts,
+        abstraction,
+    );
+    let visible: Vec<bool> = facts
+        .iter()
+        .map(|f| f.cells().all(|c| flow.contains(&c)))
+        .collect();
+    let shown: Vec<Fact> = facts
+        .iter()
+        .zip(&visible)
+        .filter(|(_, v)| **v)
+        .map(|(f, _)| *f)
+        .collect();
+    let e = l.entailment_of(&shown);
+    let entailed = facts.iter().map(|f| e.entails(f)).collect();
+    let capped = *l.capped.borrow();
+    LinkedCheck {
+        facts,
+        visible,
+        entailed,
+        capped,
+    }
+}

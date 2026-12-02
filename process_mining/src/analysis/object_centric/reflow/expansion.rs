@@ -1,13 +1,16 @@
-//! Expansion: unrecorded cells a route of the object schema writes, kept when
-//! the written participations fall inside their objects' lifetimes and show a fact the recorded
-//! cells do not entail.
+//! Expansion: unrecorded cells a route of the object schema writes, kept when the written
+//! participations fall inside their objects' lifetimes and show a fact the recorded cells do not
+//! entail.
 
 use std::collections::{BTreeMap, HashMap, HashSet};
+
+use rayon::prelude::*;
 
 use crate::core::event_data::object_centric::linked_ocel::SlimLinkedOCEL;
 use crate::utils::control::{Cancelled, Control};
 
-use super::abstraction::{Abstraction, AbstractionInput, Entailment};
+use super::abstraction::{Abstraction, AbstractionInput, Entailment, Fact};
+use super::links::{ByActivity, Links, Participations};
 use super::log::{Cell, LogView, Ot, Traces};
 use super::schema::{Func, Schema, MAX_FUNCTIONS_PER_PAIR, NONE};
 
@@ -16,8 +19,7 @@ const MAX_ROUTE_LENGTH: usize = 4;
 
 /// Writing one participation, in the work units of the search.
 const WRITE_COST: u64 = 20;
-/// Reading one object or participation of a type's traces to check what a cell shows, in the
-/// work units of the search.
+/// Reading one object or participation of a type's traces, in the work units of the search.
 const READ_COST: u64 = 5;
 
 /// A chain of schema functions and the function it computes.
@@ -95,8 +97,7 @@ fn chains(schema: &Schema) -> Vec<Route> {
 }
 
 /// One route per pair of types: the chains merged on the objects they agree about. A source
-/// object two chains map to different objects is dropped, as the pair determines nothing for
-/// it. The route is named by its shortest chain.
+/// object two chains map to different objects is dropped, as the pair determines nothing for it.
 fn agreed_routes(schema: &Schema) -> Vec<Route> {
     let mut by_pair: BTreeMap<(Ot, Ot), Vec<Route>> = BTreeMap::new();
     for r in chains(schema) {
@@ -137,36 +138,34 @@ fn agreed_routes(schema: &Schema) -> Vec<Route> {
     out
 }
 
-/// Participations, `(event, object)`.
 type Tuples = Vec<(u32, u32)>;
 
-/// An admitted cell and the participations it writes, `(event, object)`.
+/// An admitted cell and the `(event, object)` participations it writes.
 pub(crate) struct Admitted {
     pub(crate) cell: Cell,
     pub(crate) tuples: Tuples,
 }
 
-/// What expansion found.
 pub(crate) struct Expansion {
     pub(crate) admitted: Vec<Admitted>,
     /// Unrecorded cells some route writes.
     pub(crate) candidates: usize,
-    /// Whether enumerating the candidates would have exceeded the work budget, so nothing was
-    /// admitted.
+    /// The work exceeded the budget, so nothing was admitted.
     pub(crate) skipped: bool,
     pub(crate) work: u64,
 }
 
-/// The admitted cells, each with the participations of the shortest route
-/// that admits it, ties broken by the name of the route's source type.
+/// The admitted cells, each with the participations of the shortest route that admits it, ties
+/// broken by the name of the route's source type.
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn expand(
     view: &LogView,
+    by_act: &ByActivity,
     locel: &SlimLinkedOCEL,
     schema: &Schema,
     recorded: &HashMap<Cell, usize>,
     abstraction: &dyn Abstraction,
-    recorded_entailment: &dyn Entailment,
+    recorded_facts: &[Fact],
     lifetime_share: f64,
     max_work: u64,
     ctl: &Control<'_>,
@@ -229,52 +228,70 @@ pub(crate) fn expand(
     }
 
     let lifetimes = view.lifetimes();
-    let mut candidates_cells: HashSet<Cell> = recorded.keys().copied().collect();
+    let recorded_cells: HashSet<Cell> = recorded.keys().copied().collect();
     let candidates = written.len();
-    let mut admitted = Vec::new();
     let counter = ctl.counter("Expanding", Some(candidates as u64));
-    for (cell, mut options) in written {
-        ctl.check()?;
-        options.sort_by(|(x, _), (y, _)| {
-            let (x, y) = (&routes[*x], &routes[*y]);
-            (x.via.len(), &view.types[x.source], &x.via).cmp(&(
-                y.via.len(),
-                &view.types[y.source],
-                &y.via,
-            ))
-        });
-        candidates_cells.insert(cell);
-        for (_, tuples) in options {
-            let alive = tuples
-                .iter()
-                .filter(|(e, o)| {
-                    let ts = view.ev_time[*e as usize];
-                    lifetimes[*o as usize].is_some_and(|(lo, hi)| lo <= ts && ts <= hi)
-                })
-                .count();
-            if (alive as f64) < lifetime_share * tuples.len() as f64 {
-                continue;
-            }
-            let traces = Traces::build(view, locel, &tuples, Some(cell.1));
-            let input = AbstractionInput {
-                view,
-                traces: &traces,
-                candidates: &candidates_cells,
-                only_type: Some(cell.1),
-            };
-            let shows_new = abstraction.facts(&input).iter().any(|f| {
-                f.object_type == cell.1
-                    && f.cells().any(|c| c == cell)
-                    && !recorded_entailment.entails(f)
+    // Candidates are independent: each is checked against the recorded cells alone.
+    let found: Vec<Option<Admitted>> = written
+        .into_par_iter()
+        .map(|(cell, mut options)| {
+            ctl.check()?;
+            options.sort_by(|(x, _), (y, _)| {
+                let (x, y) = (&routes[*x], &routes[*y]);
+                (x.via.len(), &view.types[x.source], &x.via).cmp(&(
+                    y.via.len(),
+                    &view.types[y.source],
+                    &y.via,
+                ))
             });
-            if shows_new {
-                admitted.push(Admitted { cell, tuples });
-                break;
+            let mut candidates_cells = recorded_cells.clone();
+            candidates_cells.insert(cell);
+            let mut found = None;
+            for (_, tuples) in options {
+                let alive = tuples
+                    .iter()
+                    .filter(|(e, o)| {
+                        let ts = view.ev_time[*e as usize];
+                        lifetimes[*o as usize].is_some_and(|(lo, hi)| lo <= ts && ts <= hi)
+                    })
+                    .count();
+                if (alive as f64) < lifetime_share * tuples.len() as f64 {
+                    continue;
+                }
+                let traces = Traces::build(view, locel, &tuples, Some(cell.1));
+                let input = AbstractionInput {
+                    view,
+                    traces: &traces,
+                    candidates: &candidates_cells,
+                    only_type: Some(cell.1),
+                };
+                let shown: Vec<Fact> = abstraction
+                    .facts(&input)
+                    .into_iter()
+                    .filter(|f| {
+                        f.object_type == cell.1
+                            && f.cells().all(|c| candidates_cells.contains(&c))
+                            && f.cells().any(|c| c == cell)
+                    })
+                    .collect();
+                let mut facts = recorded_facts.to_vec();
+                facts.extend(shown.iter().copied());
+                let links = Links::new(
+                    Participations::new(view, by_act, &tuples),
+                    &facts,
+                    abstraction,
+                );
+                let by_recorded = links.entailment_of(recorded_facts);
+                if shown.iter().any(|f| !by_recorded.entails(f)) {
+                    found = Some(Admitted { cell, tuples });
+                    break;
+                }
             }
-        }
-        candidates_cells.remove(&cell);
-        counter.tick();
-    }
+            counter.tick();
+            Ok(found)
+        })
+        .collect::<Result<_, Cancelled>>()?;
+    let admitted: Vec<Admitted> = found.into_iter().flatten().collect();
     Ok(Expansion {
         admitted,
         candidates,

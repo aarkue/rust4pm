@@ -6,7 +6,7 @@ use std::collections::{HashMap, HashSet};
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 
-use super::abstraction::{by_statement, Abstraction, Entailment, Fact, Reachability};
+use super::abstraction::{by_statement, Entailment, Fact};
 use super::grid::ActivityGrid;
 use super::log::{count_arcs, Act, Cell, Ot, Variants};
 use crate::utils::control::Control;
@@ -26,15 +26,13 @@ pub enum SearchSeed {
 
 /// Work done, against a limit.
 ///
-/// The unit is roughly a nanosecond of search on a current machine, counted from the operations
-/// done instead of measured, so whether a search stops early does not depend on the machine.
-/// Cancelling through the [`Control`] stops the search as if the limit were reached.
+/// Work is counted from operations and scaled to roughly nanoseconds, so whether a search stops
+/// early does not depend on the machine. A cancel through the [`Control`] acts as the limit.
 pub(crate) struct Budget<'c> {
     pub(crate) max: u64,
     pub(crate) used: u64,
     pub(crate) hit: bool,
     ctl: &'c Control<'c>,
-    /// `used` at which the control is polled next.
     next_poll: u64,
 }
 
@@ -80,14 +78,39 @@ impl<'c> Budget<'c> {
 const REBUILD_OVERHEAD: u64 = 1_000;
 /// One node of the exact search, in work units.
 const NODE_COST: u64 = 100;
-/// Checking at a leaf of the exact search that one recorded cell of an ordering flows or is
-/// determined, in work units.
+/// Checking one stated cell at a leaf of the exact search, in work units.
 const STATED_COST: u64 = 50;
 
-/// Everything the search reads.
+/// The entailment the search checks layers against, over the facts of [`SearchInput::facts`]
+/// by index.
+pub(crate) trait Entails {
+    /// The entailment of the facts marked in `visible`.
+    fn entailment<'s>(&'s self, visible: Vec<bool>) -> Box<dyn Entailment + 's>;
+    /// The facts that entail fact `g` on their own when visible, `g` first.
+    fn one_step(&self, g: usize) -> Vec<usize>;
+    /// Work the entailments did since the last call, in work units.
+    fn take_work(&self) -> u64 {
+        0
+    }
+}
+
+impl Entails for super::links::Links<'_> {
+    fn entailment<'s>(&'s self, visible: Vec<bool>) -> Box<dyn Entailment + 's> {
+        Box::new(super::links::Links::entailment(self, visible))
+    }
+
+    fn one_step(&self, g: usize) -> Vec<usize> {
+        super::links::Links::one_step(self, g)
+    }
+
+    fn take_work(&self) -> u64 {
+        super::links::Links::take_work(self)
+    }
+}
+
 pub(crate) struct SearchInput<'a> {
     pub(crate) facts: &'a [Fact],
-    pub(crate) abstraction: &'a dyn Abstraction,
+    pub(crate) entails: &'a dyn Entails,
     /// Participations per candidate cell.
     pub(crate) cost: &'a HashMap<Cell, usize>,
     pub(crate) recorded: &'a HashMap<Cell, usize>,
@@ -97,8 +120,6 @@ pub(crate) struct SearchInput<'a> {
     pub(crate) n_acts: usize,
     pub(crate) variants: &'a Variants,
     pub(crate) grid: &'a [ActivityGrid],
-    /// The orderings the repair phase reads, which are not `facts` under another abstraction.
-    pub(crate) orderings: &'a [Fact],
 }
 
 impl SearchInput<'_> {
@@ -106,9 +127,15 @@ impl SearchInput<'_> {
         self.cost.get(&c).copied().unwrap_or(0)
     }
 
-    /// Collecting the visible facts, the closure, and checking every fact against it.
+    /// Collecting the visible facts and checking every fact against them.
     fn rebuild_cost(&self) -> u64 {
-        REBUILD_OVERHEAD + Reachability::cost(self.n_acts) + 2 * self.facts.len() as u64
+        let n = self.n_acts as u64;
+        REBUILD_OVERHEAD + (n * n * n.div_ceil(64)).max(1) + 2 * self.facts.len() as u64
+    }
+
+    fn visible_mask(&self, visible: &[Fact]) -> Vec<bool> {
+        let shown: HashSet<&Fact> = visible.iter().collect();
+        self.facts.iter().map(|f| shown.contains(f)).collect()
     }
 }
 
@@ -141,10 +168,9 @@ impl Layer {
         }
     }
 
-    /// The layer with the cells [`repair`] adds.
     fn repaired(self, input: &SearchInput<'_>) -> Self {
         let mut cells = self.cells;
-        let added = repair(input.grid, input.orderings, &mut cells);
+        let added = repair(input.grid, input.facts, &mut cells);
         Layer {
             repaired: added,
             ..Layer::new(input, cells, self.seed, self.entailed)
@@ -171,7 +197,7 @@ struct State<'a> {
     needed_by: HashMap<Cell, Vec<usize>>,
     /// Kept cells of each fact.
     have: Vec<usize>,
-    entailment: Option<Box<dyn Entailment>>,
+    entailment: Option<Box<dyn Entailment + 'a>>,
 }
 
 impl<'a> State<'a> {
@@ -212,20 +238,15 @@ impl<'a> State<'a> {
     }
 
     /// The entailment of the visible facts, or `None` once the budget is spent.
-    fn entailment(&mut self, budget: &mut Budget<'_>) -> Option<&dyn Entailment> {
+    fn entailment(&mut self, budget: &mut Budget<'_>) -> Option<&(dyn Entailment + 'a)> {
         if self.entailment.is_none() {
             if !budget.spend(self.input.rebuild_cost()) {
                 return None;
             }
-            let visible: Vec<Fact> = (0..self.needs.len())
-                .filter(|f| self.have[*f] == self.needs[*f].len())
-                .map(|f| self.input.facts[f])
+            let visible: Vec<bool> = (0..self.needs.len())
+                .map(|f| self.have[f] == self.needs[f].len())
                 .collect();
-            self.entailment = Some(
-                self.input
-                    .abstraction
-                    .entailment(&visible, self.input.n_acts),
-            );
+            self.entailment = Some(self.input.entails.entailment(visible));
         }
         self.entailment.as_deref()
     }
@@ -233,10 +254,11 @@ impl<'a> State<'a> {
     fn entailed(&mut self, budget: &mut Budget<'_>) -> Option<usize> {
         let facts = self.input.facts;
         let e = self.entailment(budget)?;
-        Some(facts.iter().filter(|f| e.entails(f)).count())
+        let n = facts.iter().filter(|f| e.entails(f)).count();
+        let work = self.input.entails.take_work();
+        (work == 0 || budget.spend(work)).then_some(n)
     }
 
-    /// Keep every cell of the facts not yet visible, which makes every fact visible.
     fn keep_all_needed(&mut self) {
         let missing: Vec<Cell> = self.needs.iter().flatten().copied().collect();
         for c in missing {
@@ -247,8 +269,7 @@ impl<'a> State<'a> {
     fn layer(&mut self, seed: SearchSeed, budget: &mut Budget<'_>) -> Layer {
         let entailed = match self.entailed(budget) {
             Some(n) => n,
-            // Without the budget to check, the only layer known to be preserving is one where
-            // every fact is visible.
+            // Without budget to check, only a layer showing every fact is known to preserve.
             None => {
                 self.keep_all_needed();
                 self.input.facts.len()
@@ -258,8 +279,8 @@ impl<'a> State<'a> {
     }
 }
 
-/// For every fact not yet entailed, rarest first, keep the cells of the cheapest fact of the
-/// same kind about the same activities.
+/// For every fact not yet entailed, rarest first, keep the cells of the cheapest fact that
+/// entails it on its own, at worst its own.
 fn cover(st: &mut State<'_>, budget: &mut Budget<'_>) {
     let input = st.input;
     let statements = by_statement(input.facts);
@@ -287,9 +308,11 @@ fn cover(st: &mut State<'_>, budget: &mut Budget<'_>) {
                 return;
             }
         }
-        let best = statements[&(f.kind, f.activities)]
-            .iter()
-            .map(|j| &input.facts[*j])
+        let best = input
+            .entails
+            .one_step(i)
+            .into_iter()
+            .map(|j| &input.facts[j])
             .min_by_key(|g| {
                 let spend: usize = g
                     .cells()
@@ -369,19 +392,17 @@ pub(crate) fn heuristic(input: &SearchInput<'_>, budget: &mut Budget<'_>) -> Lay
     }
 }
 
-/// The recorded cells `(x, t)` of the orderings `(t, a, b)` with `x` in `{a, b}`, in the order
-/// of `orderings`.
-fn ordering_cells(grid: &[ActivityGrid], orderings: &[Fact]) -> Vec<Cell> {
+/// The recorded cells the facts need, in the order of `facts`.
+fn fact_cells(grid: &[ActivityGrid], facts: &[Fact]) -> Vec<Cell> {
     let mut seen = HashSet::new();
-    orderings
+    facts
         .iter()
         .flat_map(|f| f.activities.map(|x| (x, f.object_type)))
-        .filter(|(x, t)| grid[*x].slot(*t).is_some())
+        .filter(|(x, t)| grid.get(*x).is_some_and(|g| g.slot(*t).is_some()))
         .filter(|c| seen.insert(*c))
         .collect()
 }
 
-/// For every slot of `x`, the slot it is reconstructed from under `flow`.
 fn determining_at(grid: &[ActivityGrid], x: Act, flow: &HashSet<Cell>) -> Vec<Option<usize>> {
     let here = &grid[x];
     let flows: Vec<bool> = here
@@ -400,7 +421,6 @@ fn stated_at(grid: &[ActivityGrid], x: Act, types: &[Ot], flow: &HashSet<Cell>) 
     })
 }
 
-/// The types of `cells` by activity.
 fn by_activity(cells: &[Cell]) -> HashMap<Act, Vec<Ot>> {
     let mut by_act: HashMap<Act, Vec<Ot>> = HashMap::new();
     for (x, t) in cells.iter().copied() {
@@ -409,14 +429,13 @@ fn by_activity(cells: &[Cell]) -> HashMap<Act, Vec<Ot>> {
     by_act
 }
 
-/// Add recorded cells of the orderings `(t, a, b)` to `flow` until every recorded cell `(x, t)`,
-/// `x` in `{a, b}`, flows or is determined by the flow cells at `x`, and return how many.
+/// Add recorded cells the facts need to `flow` until each flows or is determined by the flow
+/// cells at its activity, and return how many.
 ///
-/// One pass adds each such cell not yet determined, in the order of `orderings`. A second pass
-/// drops again each added cell, last first, without which every such cell still flows or is
-/// determined, so no proper subset of the added cells suffices.
-pub(crate) fn repair(grid: &[ActivityGrid], orderings: &[Fact], flow: &mut HashSet<Cell>) -> usize {
-    let cells = ordering_cells(grid, orderings);
+/// A second pass drops each added cell, last first, that the others make redundant, so no
+/// proper subset of the added cells suffices.
+pub(crate) fn repair(grid: &[ActivityGrid], facts: &[Fact], flow: &mut HashSet<Cell>) -> usize {
+    let cells = fact_cells(grid, facts);
     let mut via: HashMap<Act, Vec<Option<usize>>> = HashMap::new();
     let mut added: Vec<Cell> = Vec::new();
     for (x, t) in cells.iter().copied() {
@@ -445,24 +464,17 @@ pub(crate) fn repair(grid: &[ActivityGrid], orderings: &[Fact], flow: &mut HashS
     kept
 }
 
-/// The preserving flow layer with the fewest arcs that leaves no recorded cell of an ordering
-/// undetermined (what [`repair`] establishes), by branch and bound over the rows of the object
-/// types, or `None` if the budget runs out first.
+/// The preserving, repaired flow layer with the fewest arcs, by branch and bound over one row
+/// per type that shows a fact, or `None` if the budget runs out.
 ///
-/// Only types that show a fact or order a pair get a row. The repaired heuristic layer `seed`
-/// lies in that space, so the result has at most its arcs.
+/// The repaired heuristic layer `seed` lies in that space, so the result has at most its arcs.
 pub(crate) fn exact(
     input: &SearchInput<'_>,
     seed: &Layer,
     budget: &mut Budget<'_>,
 ) -> Option<Layer> {
     // A cell of another type makes no fact visible and is never repaired.
-    let shown: HashSet<Ot> = input
-        .facts
-        .iter()
-        .chain(input.orderings)
-        .map(|f| f.object_type)
-        .collect();
+    let shown: HashSet<Ot> = input.facts.iter().map(|f| f.object_type).collect();
     let mut rows_of: HashMap<Ot, Vec<Act>> = HashMap::new();
     for c in input.cost.keys().filter(|c| shown.contains(&c.1)) {
         rows_of.entry(c.1).or_default().push(c.0);
@@ -484,7 +496,7 @@ pub(crate) fn exact(
     }
     let mut seed_cells: Vec<Cell> = seed.cells.iter().copied().collect();
     seed_cells.sort_unstable();
-    let stated = by_activity(&ordering_cells(input.grid, input.orderings));
+    let stated = by_activity(&fact_cells(input.grid, input.facts));
     let stated_cost = STATED_COST * stated.values().map(Vec::len).sum::<usize>() as u64;
     let mut walk = Descent {
         input,
@@ -522,7 +534,7 @@ struct TypeRow<'a> {
     acts: Vec<Act>,
     facts: Vec<Fact>,
     variants: &'a [(Ot, Vec<Act>)],
-    /// Activities over all variants, what scoring a row reads.
+    /// Activities over all variants, the work of scoring a row.
     variant_len: u64,
     /// Variants each activity of `acts` occurs in.
     in_variants: Vec<Vec<usize>>,
@@ -560,7 +572,6 @@ impl<'a> TypeRow<'a> {
         }
     }
 
-    /// Directly-follows arcs of the type's variants projected onto the kept activities.
     fn arcs(&self, row: &[bool]) -> usize {
         let keep: HashSet<Act> = self
             .acts
@@ -581,9 +592,8 @@ struct Descent<'a, 'b, 'c> {
     types: Vec<TypeRow<'a>>,
     /// Facts the types from `i` on can make visible.
     suffix: Vec<Vec<Fact>>,
-    /// The recorded cells of the orderings by activity, each to flow or be determined.
+    /// The recorded cells the facts need, by activity, each to flow or be determined.
     stated: HashMap<Act, Vec<Ot>>,
-    /// Checking `stated`, in work units.
     stated_cost: u64,
     row: Vec<bool>,
     /// How many kept activities of the current row each of its variants holds.
@@ -605,9 +615,11 @@ impl Descent<'_, '_, '_> {
         }
         let e = self
             .input
-            .abstraction
-            .entailment(visible, self.input.n_acts);
-        self.input.facts.iter().all(|f| e.entails(f))
+            .entails
+            .entailment(self.input.visible_mask(visible));
+        let all = self.input.facts.iter().all(|f| e.entails(f));
+        let work = self.input.entails.take_work();
+        (work == 0 || self.budget.spend(work)) && all
     }
 
     /// Whether every cell of `stated` flows or is determined by the fixed cells.
@@ -735,10 +747,40 @@ impl Descent<'_, '_, '_> {
     }
 }
 
+/// For tests without a log: a visible fact entails every fact of the same kind about the same
+/// activities.
+#[cfg(test)]
+pub(crate) struct SameStatement<'f>(pub(crate) &'f [Fact]);
+
+#[cfg(test)]
+impl Entails for SameStatement<'_> {
+    fn entailment<'s>(&'s self, visible: Vec<bool>) -> Box<dyn Entailment + 's> {
+        struct E<'s>(&'s [Fact], Vec<bool>);
+        impl Entailment for E<'_> {
+            fn entails(&self, f: &Fact) -> bool {
+                self.0
+                    .iter()
+                    .zip(&self.1)
+                    .any(|(g, v)| *v && g.kind == f.kind && g.activities == f.activities)
+            }
+        }
+        Box::new(E(self.0, visible))
+    }
+
+    fn one_step(&self, g: usize) -> Vec<usize> {
+        let f = self.0[g];
+        std::iter::once(g)
+            .chain((0..self.0.len()).filter(|h| {
+                *h != g && self.0[*h].kind == f.kind && self.0[*h].activities == f.activities
+            }))
+            .collect()
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::analysis::object_centric::reflow::abstraction::{FactKind, OrderingAbstraction};
+    use crate::analysis::object_centric::reflow::abstraction::FactKind;
 
     fn order(t: Ot) -> Fact {
         Fact {
@@ -759,7 +801,7 @@ mod tests {
         let types = ["a".to_string(), "b".to_string()];
         check(&SearchInput {
             facts: &facts,
-            abstraction: &OrderingAbstraction,
+            entails: &SameStatement(&facts),
             cost: &cost,
             recorded: &cost,
             objects_per_type: &[1, 1],
@@ -768,7 +810,6 @@ mod tests {
             n_acts: 2,
             variants: &variants,
             grid: &[],
-            orderings: &[],
         });
     }
 

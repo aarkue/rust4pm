@@ -5,7 +5,7 @@ use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 
 use super::log::{LogView, Ot};
-use super::schema::{Schema, NONE};
+use super::schema::{RecordedRelation, Schema, NONE};
 use crate::utils::control::{Cancelled, Control};
 
 /// A recorded object-to-object relation, by qualifier and direction.
@@ -21,7 +21,7 @@ pub struct QualifiedRelation {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(tag = "kind", rename_all = "camelCase")]
 pub enum ReconstructionVia {
-    /// The objects the union of these recorded relations relates the source objects to.
+    /// The objects these recorded relations relate the source objects to, joined.
     Recorded {
         /// The relations, at least one.
         relations: Vec<QualifiedRelation>,
@@ -45,7 +45,7 @@ pub struct Reconstruction {
 /// The recorded cells of one activity and which reconstructs which.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
 pub(crate) struct ActivityGrid {
-    /// Object types the activity's events name, sorted.
+    /// Object types the activity's events involve, sorted.
     pub(crate) present: Vec<Ot>,
     /// Participations per present type.
     pub(crate) counts: Vec<usize>,
@@ -66,10 +66,7 @@ impl ActivityGrid {
     }
 
     /// For every present type, the slot it is reconstructed from on a shortest chain from the
-    /// flowing slots, or `None` if it flows or nothing reaches it.
-    ///
-    /// The chain is walked in rounds, and in each round a cell is reached from the lowest slot
-    /// that reaches it.
+    /// flowing slots, or `None` if it flows or nothing reaches it. Ties go to the lowest slot.
     pub(crate) fn determining(&self, flows: &[bool]) -> Vec<Option<usize>> {
         let k = self.present.len();
         let mut have = flows.to_vec();
@@ -172,7 +169,6 @@ pub(crate) fn build_grid(
     Ok(grid)
 }
 
-/// Sort and deduplicate.
 fn set(mut v: Vec<u32>) -> Vec<u32> {
     v.sort_unstable();
     v.dedup();
@@ -180,8 +176,7 @@ fn set(mut v: Vec<u32>) -> Vec<u32> {
 }
 
 /// The share of events at which `ok` holds, given the objects of `s` and `t`, if it reaches
-/// `theta`. An event naming neither type is recomputed exactly, one naming only one of them is
-/// not.
+/// `theta`.
 fn share_at_least(
     events: &[EventObjects],
     s: Ot,
@@ -194,25 +189,18 @@ fn share_at_least(
     }
     let good = events
         .iter()
-        .filter(|ev| {
-            let (os, ot) = (of_type(ev, s), of_type(ev, t));
-            match (os.is_empty(), ot.is_empty()) {
-                (true, true) => true,
-                (false, false) => ok(os, ot),
-                _ => false,
-            }
-        })
+        .filter(|ev| ok(of_type(ev, s), of_type(ev, t)))
         .count();
     let share = good as f64 / events.len() as f64;
     (good as f64 >= theta * events.len() as f64).then_some(share)
 }
 
-/// Whether the cell of `t` is reconstructed from the cell of `s` at a share `theta` of the
-/// events: by a union of recorded relations, the image under a function, or the preimage under
-/// a function (tried in this order).
+/// How the cell of `t` is reconstructed from the cell of `s` at a share `theta` of the events,
+/// trying a union of recorded relations, then the image and the preimage under a function.
 ///
-/// A recorded relation joins the union only if its image never exceeds the objects of `t` at
-/// any event, and the union of all such relations is the largest union that may work.
+/// Two unions of recorded relations compete; the one matching more events wins: those whose
+/// image never exceeds the objects of `t`, and those exceeding them at most at a share
+/// `1 - theta` of the events.
 fn reconstructs(
     events: &[EventObjects],
     s: Ot,
@@ -221,48 +209,71 @@ fn reconstructs(
     theta: f64,
 ) -> Option<Reconstruction> {
     if let Some(relations) = schema.recorded.get(&(s, t)) {
-        let admissible: Vec<_> = relations
-            .iter()
-            .filter(|r| {
-                events.iter().all(|ev| {
+        let exceeds_at = |r: &RecordedRelation| {
+            events
+                .iter()
+                .filter(|ev| {
                     let ot = of_type(ev, t);
                     of_type(ev, s)
                         .iter()
                         .flat_map(|x| r.relation.image(*x))
-                        .all(|y| ot.binary_search(y).is_ok())
+                        .any(|y| ot.binary_search(y).is_err())
                 })
-            })
+                .count()
+        };
+        let exceeding: Vec<usize> = relations.iter().map(exceeds_at).collect();
+        let never: Vec<_> = relations
+            .iter()
+            .zip(&exceeding)
+            .filter(|(_, n)| **n == 0)
+            .map(|(r, _)| r)
             .collect();
-        if !admissible.is_empty() {
-            let share = share_at_least(events, s, t, theta, |os, ot| {
-                let image = set(admissible
-                    .iter()
-                    .flat_map(|r| os.iter().flat_map(|x| r.relation.image(*x)))
-                    .copied()
-                    .collect());
-                image == ot
+        let rarely: Vec<_> = relations
+            .iter()
+            .zip(&exceeding)
+            .filter(|(_, n)| **n as f64 <= (1.0 - theta) * events.len() as f64)
+            .map(|(r, _)| r)
+            .collect();
+        // On a tie the smaller union wins: `max_by` keeps the last maximum.
+        let best = [rarely, never]
+            .into_iter()
+            .filter(|union| !union.is_empty())
+            .filter_map(|union| {
+                let share = share_at_least(events, s, t, theta, |os, ot| {
+                    let image = set(union
+                        .iter()
+                        .flat_map(|r| os.iter().flat_map(|x| r.relation.image(*x)))
+                        .copied()
+                        .collect());
+                    image == ot
+                })?;
+                Some((union, share))
+            })
+            .max_by(|(_, x), (_, y)| x.total_cmp(y));
+        if let Some((union, share)) = best {
+            return Some(Reconstruction {
+                via: ReconstructionVia::Recorded {
+                    relations: union
+                        .iter()
+                        .map(|r| QualifiedRelation {
+                            qualifier: r.qualifier.clone(),
+                            reversed: r.reversed,
+                        })
+                        .collect(),
+                },
+                share,
             });
-            if let Some(share) = share {
-                return Some(Reconstruction {
-                    via: ReconstructionVia::Recorded {
-                        relations: admissible
-                            .iter()
-                            .map(|r| QualifiedRelation {
-                                qualifier: r.qualifier.clone(),
-                                reversed: r.reversed,
-                            })
-                            .collect(),
-                    },
-                    share,
-                });
-            }
         }
     }
 
     for f in schema.functions.get(&(s, t)).into_iter().flatten() {
         let share = share_at_least(events, s, t, theta, |os, ot| {
-            os.iter().all(|x| f[*x as usize] != NONE)
-                && set(os.iter().map(|x| f[*x as usize]).collect()) == ot
+            set(os
+                .iter()
+                .map(|x| f[*x as usize])
+                .filter(|y| *y != NONE)
+                .collect())
+                == ot
         });
         if let Some(share) = share {
             return Some(Reconstruction {

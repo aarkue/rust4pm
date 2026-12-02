@@ -22,18 +22,16 @@ pub(crate) type Cell = (Act, Ot);
 
 /// The recorded participations of a log, indexed for Reflow.
 ///
-/// Activities and object types are sorted by name, so every tie broken by index is broken the
-/// same way whatever order the importer used.
+/// Activities and object types are sorted by name, so ties broken by index do not depend on the
+/// import order.
 pub(crate) struct LogView {
     pub(crate) activities: Vec<String>,
     pub(crate) types: Vec<String>,
     pub(crate) ev_act: Vec<Act>,
     pub(crate) ev_time: Vec<i64>,
     ev_off: Vec<usize>,
-    /// The distinct recorded objects of each event, sorted by type and then by object.
     ev_obj: Vec<u32>,
     ob_off: Vec<usize>,
-    /// The events recording each object, in index order.
     ob_ev: Vec<u32>,
     pub(crate) ob_type: Vec<Ot>,
     /// Position of each object among the objects of its type.
@@ -213,8 +211,7 @@ impl LogView {
         })
     }
 
-    /// The first and last recorded timestamp of every object, `None` for an object without
-    /// events.
+    /// The first and last recorded timestamp of every object.
     pub(crate) fn lifetimes(&self) -> Vec<Option<(i64, i64)>> {
         let mut out: Vec<Option<(i64, i64)>> = vec![None; self.n_objects()];
         for e in 0..self.n_events() {
@@ -230,25 +227,20 @@ impl LogView {
         out
     }
 
-    /// Objects of each type.
     pub(crate) fn objects_per_type(&self) -> Vec<usize> {
         self.objects_of_type.iter().map(Vec::len).collect()
     }
 }
 
-/// Every object's events in order, the recorded ones and those of `extra`.
-///
-/// Events are ordered by timestamp, then activity, then event id, so the order is a function of
-/// the log and not of the import order.
+/// Every object's events, ordered by timestamp, then activity, then event id, so the order does
+/// not depend on the import order.
 pub(crate) struct Traces {
     off: Vec<usize>,
-    /// `(timestamp, activity)` per event.
     items: Vec<(i64, Act)>,
 }
 
 impl Traces {
-    /// The traces of the objects of `types` (all types if `None`), with the participations of
-    /// `extra` added.
+    /// The traces of the objects of `only_type` (all if `None`), with `extra` participations.
     pub(crate) fn build(
         view: &LogView,
         locel: &SlimLinkedOCEL,
@@ -289,16 +281,14 @@ impl Traces {
         Self { off, items }
     }
 
-    /// The events of one object, in order.
     pub(crate) fn of(&self, o: u32) -> &[(i64, Act)] {
         &self.items[self.off[o as usize]..self.off[o as usize + 1]]
     }
 }
 
-/// Distinct activity sequences per object type, to count the directly-follows arcs a set of
-/// flow cells induces.
+/// Distinct activity sequences per object type, to count the arcs of a flow layer.
 pub(crate) struct Variants {
-    /// `(object type, activities)`, one per distinct sequence, sorted.
+    /// `(object type, activities)`, sorted.
     pub(crate) variants: Vec<(Ot, Vec<Act>)>,
 }
 
@@ -314,14 +304,12 @@ impl Variants {
         Self { variants }
     }
 
-    /// The directly-follows arcs of the traces projected onto the cells for which `flows` holds.
     pub(crate) fn arcs(&self, flows: impl Fn(Cell) -> bool) -> usize {
         count_arcs(&self.variants, flows)
     }
 }
 
-/// The directly-follows arcs `(type, from, to)` of activity sequences projected onto the cells
-/// for which `flows` holds.
+/// The directly-follows arcs of the sequences projected onto the cells where `flows` holds.
 pub(crate) fn count_arcs(variants: &[(Ot, Vec<Act>)], flows: impl Fn(Cell) -> bool) -> usize {
     let mut arcs: std::collections::HashSet<(Ot, Act, Act)> = Default::default();
     for (t, seq) in variants {
@@ -336,7 +324,6 @@ pub(crate) fn count_arcs(variants: &[(Ot, Vec<Act>)], flows: impl Fn(Cell) -> bo
     arcs.len()
 }
 
-/// The event and object of a participation, by id.
 pub(crate) fn tuple_ids(locel: &SlimLinkedOCEL, e: u32, o: u32) -> (String, String) {
     (
         locel.get_ev_id(EventIndex::from(e)).to_string(),

@@ -1,15 +1,16 @@
-//! Behavioral abstractions: the facts a log shows, the cells each
-//! fact needs to be visible, and when visible facts entail a fact.
+//! Behavioral abstractions: the facts a log shows, the cells each fact needs to be visible, and
+//! when visible facts entail a fact.
 //!
 //! A new abstraction implements [`Abstraction`] and is passed to
-//! [`reflow_with`](super::reflow_with). To make it selectable by name, e.g., from the bindings,
-//! add a variant to [`AbstractionKind`].
+//! [`reflow_with`](super::reflow_with), or gets a variant of [`AbstractionKind`] to be selectable
+//! by name.
 
 use std::collections::{HashMap, HashSet};
 
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 
+use super::links::Composition;
 use super::log::{Act, Cell, LogView, Ot, Traces};
 
 /// The kind of a fact, e.g., [`FactKind::ORDER`].
@@ -24,16 +25,15 @@ impl FactKind {
     pub const ORDER: FactKind = FactKind("order");
 }
 
-/// A statement one object type makes about two activities.
+/// A fact one object type shows about two activities.
 ///
-/// The type shows the fact only while it flows at both activities, so the fact needs the cells
-/// `(activities[0], object_type)` and `(activities[1], object_type)`. A fact about a single
-/// activity names it twice.
+/// The type shows the fact only while it flows at both activities. A fact about a single
+/// activity lists it twice.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub struct Fact {
     /// What the fact states.
     pub kind: FactKind,
-    /// The type that makes the statement, as an index into
+    /// The type that shows the fact, as an index into
     /// [`AbstractionInput::object_types`].
     pub object_type: usize,
     /// The activities, as indices into [`AbstractionInput::activities`].
@@ -78,14 +78,12 @@ impl AbstractionInput<'_> {
         &self.view.types
     }
 
-    /// The object types to extract facts for: all, or one when Reflow only needs the facts of
-    /// a single type.
+    /// The object types to extract facts for, all or a single one.
     pub fn types(&self) -> impl Iterator<Item = usize> + '_ {
         (0..self.view.types.len()).filter(|t| self.only_type.is_none_or(|o| o == *t))
     }
 
-    /// Whether `(activity, object_type)` is a candidate cell. A fact may only need candidate
-    /// cells.
+    /// Whether `(activity, object_type)` is a candidate cell. Facts must only need candidate cells.
     pub fn is_candidate(&self, activity: usize, object_type: usize) -> bool {
         self.candidates.contains(&(activity, object_type))
     }
@@ -109,13 +107,36 @@ pub trait Entailment {
 }
 
 /// A behavioral abstraction: which facts a log shows, and when facts entail a fact.
-pub trait Abstraction {
+pub trait Abstraction: Sync {
     /// The facts the log shows over its candidate cells, for the types of
     /// [`AbstractionInput::types`]. A fact that needs a non-candidate cell is ignored.
     fn facts(&self, input: &AbstractionInput<'_>) -> Vec<Fact>;
 
-    /// The entailment of a set of visible facts, over `n_activities` activities.
-    fn entailment(&self, visible: &[Fact], n_activities: usize) -> Box<dyn Entailment>;
+    /// How facts of `kind` follow from visible facts. By default, a fact is entailed only by
+    /// itself.
+    fn composition(&self, _kind: FactKind) -> Composition {
+        Composition::Visible
+    }
+
+    /// The facts a path for a fact of `kind` may step along: by default facts of `kind` itself.
+    /// Each kind appears at most once. A step's fact must state, for its type, at least what a
+    /// fact of `kind` states, so that the rule of [`Abstraction::composition`] stays sound.
+    fn steps(&self, kind: FactKind) -> Vec<Step> {
+        vec![Step {
+            kind,
+            reversed: false,
+        }]
+    }
+}
+
+/// A kind of fact a path may step along, see [`Abstraction::steps`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct Step {
+    /// The kind of the step's facts.
+    pub kind: FactKind,
+    /// Whether a step fact lists its activities in the opposite order of the fact the path is
+    /// for, e.g., a precedence `(t, x, y)` stepping from `y` to `x` toward a coexistence.
+    pub reversed: bool,
 }
 
 /// The abstractions Reflow can select by name.
@@ -134,21 +155,14 @@ impl AbstractionKind {
             AbstractionKind::Ordering => Box::new(OrderingAbstraction),
         }
     }
-
-    /// Whether the abstraction's facts are the orderings, so the repair phase need not extract
-    /// them again.
-    pub(crate) fn facts_are_orderings(self) -> bool {
-        match self {
-            AbstractionKind::Ordering => true,
-        }
-    }
 }
 
 /// The ordering abstraction.
 ///
 /// An object votes for `(a, b)` when its first `a` event is strictly before its last `b` event.
 /// A type orders `(a, b)` when one of its objects votes for it and none for `(b, a)`. Visible
-/// orderings entail every ordering on a path of visible orderings, whichever types they are of.
+/// orderings entail an ordering along a path whose events the objects connect
+/// ([`Composition::Before`]).
 #[derive(Debug, Clone, Copy, Default)]
 pub struct OrderingAbstraction;
 
@@ -197,86 +211,16 @@ impl Abstraction for OrderingAbstraction {
         out
     }
 
-    fn entailment(&self, visible: &[Fact], n_activities: usize) -> Box<dyn Entailment> {
-        Box::new(OrderEntailment::new(visible, n_activities))
-    }
-}
-
-/// Orderings entailed through a path of visible orderings, and every other visible fact.
-pub(crate) struct OrderEntailment {
-    paths: Reachability,
-    other: HashSet<Fact>,
-}
-
-impl OrderEntailment {
-    pub(crate) fn new(visible: &[Fact], n_activities: usize) -> Self {
-        let pairs = visible
-            .iter()
-            .filter(|f| f.kind == FactKind::ORDER)
-            .map(|f| (f.activities[0], f.activities[1]));
-        Self {
-            paths: Reachability::new(pairs, n_activities),
-            other: visible
-                .iter()
-                .filter(|f| f.kind != FactKind::ORDER)
-                .copied()
-                .collect(),
-        }
-    }
-}
-
-impl Entailment for OrderEntailment {
-    fn entails(&self, fact: &Fact) -> bool {
-        if fact.kind == FactKind::ORDER {
-            self.paths.holds(fact.activities[0], fact.activities[1])
+    fn composition(&self, kind: FactKind) -> Composition {
+        if kind == FactKind::ORDER {
+            Composition::Before
         } else {
-            self.other.contains(fact)
+            Composition::Visible
         }
     }
 }
 
-/// The transitive closure of a relation over `n` activities, as bit rows.
-pub(crate) struct Reachability {
-    n: usize,
-    words: usize,
-    bits: Vec<u64>,
-}
-
-impl Reachability {
-    pub(crate) fn new(pairs: impl IntoIterator<Item = (Act, Act)>, n: usize) -> Self {
-        let words = n.div_ceil(64).max(1);
-        let mut bits = vec![0u64; n * words];
-        for (x, y) in pairs {
-            bits[x * words + y / 64] |= 1u64 << (y % 64);
-        }
-        for k in 0..n {
-            let (head, tail) = bits.split_at_mut(k * words);
-            let (row_k, rest) = tail.split_at_mut(words);
-            let through = |row: &mut [u64]| {
-                if row[k / 64] >> (k % 64) & 1 == 1 {
-                    for (x, y) in row.iter_mut().zip(row_k.iter()) {
-                        *x |= *y;
-                    }
-                }
-            };
-            head.chunks_mut(words).for_each(through);
-            rest.chunks_mut(words).for_each(through);
-        }
-        Self { n, words, bits }
-    }
-
-    pub(crate) fn holds(&self, x: Act, y: Act) -> bool {
-        x < self.n && y < self.n && self.bits[x * self.words + y / 64] >> (y % 64) & 1 == 1
-    }
-
-    /// Word operations one closure over `n` activities takes, the unit of the work budget.
-    pub(crate) fn cost(n: usize) -> u64 {
-        let n = n as u64;
-        (n * n * n.div_ceil(64)).max(1)
-    }
-}
-
-/// Facts grouped by kind and activities, i.e., by what any type could show instead.
+/// Facts grouped by kind and activities.
 pub(crate) fn by_statement(facts: &[Fact]) -> HashMap<(FactKind, [usize; 2]), Vec<usize>> {
     let mut out: HashMap<(FactKind, [usize; 2]), Vec<usize>> = HashMap::new();
     for (i, f) in facts.iter().enumerate() {
@@ -288,32 +232,6 @@ pub(crate) fn by_statement(facts: &[Fact]) -> HashMap<(FactKind, [usize; 2]), Ve
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    fn order(t: usize, a: usize, b: usize) -> Fact {
-        Fact {
-            kind: FactKind::ORDER,
-            object_type: t,
-            activities: [a, b],
-        }
-    }
-
-    #[test]
-    fn a_path_of_orderings_entails_its_ends_whatever_the_types() {
-        let e = OrderEntailment::new(&[order(0, 0, 1), order(1, 1, 2)], 3);
-        assert!(e.entails(&order(2, 0, 2)));
-        assert!(!e.entails(&order(0, 2, 0)));
-        let other = Fact {
-            kind: FactKind("exclusive"),
-            ..order(0, 0, 2)
-        };
-        assert!(!e.entails(&other), "a path says nothing about another kind");
-    }
-
-    #[test]
-    fn reachability_crosses_word_boundaries() {
-        let r = Reachability::new((0..130).map(|i| (i, i + 1)), 131);
-        assert!(r.holds(0, 130) && r.holds(63, 64) && !r.holds(130, 0));
-    }
 
     #[test]
     fn a_fact_about_one_activity_needs_one_cell() {

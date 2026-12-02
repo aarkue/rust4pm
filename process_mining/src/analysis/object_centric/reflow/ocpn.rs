@@ -1,6 +1,5 @@
-//! The annotated object-centric Petri net: discovered from the flow
-//! projection, with the non-flow cells as annotations of its transitions and, optionally, as
-//! places.
+//! The annotated object-centric Petri net: discovered from the flow projection, with the
+//! non-flow cells as annotations of its transitions and, optionally, as places.
 
 use std::collections::{BTreeMap, HashMap, HashSet};
 
@@ -23,8 +22,9 @@ use super::{flow_projection, CellState, ReflowOptions, ReflowResult};
 pub struct AnnotatedOcpnOptions {
     /// How the net is discovered from the flow projection.
     pub discovery: OcpnDiscoveryOptions,
-    /// Also draw the non-flow cells as places: an involved cell as a self-loop place at its
-    /// transition, an implied cell as a copy of the determining flow type's places.
+    /// Also draw the non-flow cells as places. An involved cell gets a self-loop place, or a
+    /// place before and after its transition if no object takes part twice. An implied cell gets
+    /// a copy of the determining flow type's places.
     pub places: bool,
 }
 
@@ -34,8 +34,7 @@ pub struct AnnotatedOcpnOptions {
 pub struct CellAnnotation {
     /// The object type of the cell.
     pub object_type: String,
-    /// For an implied cell, the type it is recomputed from (drawn as `from -> object_type`).
-    /// `None` for an involved cell.
+    /// For an implied cell, the type it is recomputed from, `None` for an involved cell.
     pub from: Option<String>,
 }
 
@@ -43,7 +42,7 @@ pub struct CellAnnotation {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(tag = "kind", rename_all = "camelCase")]
 pub enum PlaceRole {
-    /// A self-loop place of an involved cell.
+    /// A place of an involved cell: a self-loop, or the place before or after its transition.
     Involved,
     /// A copy of a place of `carrier`, the flow type an implied cell is recomputed from.
     Mapped {
@@ -74,14 +73,12 @@ pub struct AnnotatedOcpn {
     pub annotations: BTreeMap<String, Vec<CellAnnotation>>,
     /// Places added for non-flow cells.
     pub places: Vec<AddedPlace>,
-    /// The fewest and most objects per event of every cell, by activity and object type. See
-    /// [`ReflowResult::involvements`].
+    /// See [`ReflowResult::involvements`].
     pub involvements: BTreeMap<String, BTreeMap<String, ObjectInvolvementCounts>>,
 }
 
-/// Discover the annotated net of a tagged log, reading the annotation off the tags
-/// ([`reflow_from_tagged`](super::reflow_from_tagged)) under the determination threshold `theta`
-/// ([`ReflowOptions::theta`]).
+/// Discover the annotated net of a tagged log, reading the annotation off the tags under the
+/// determination threshold `theta`.
 pub fn annotated_ocpn(
     tagged: &SlimLinkedOCEL,
     theta: f64,
@@ -202,11 +199,10 @@ fn carrier(result: &ReflowResult, activity: &str, object_type: &str) -> Option<S
     None
 }
 
-/// Per object type and activity, whether an object of the type takes part in the activity more
-/// than once.
-fn repeated(log: &SlimLinkedOCEL) -> HashSet<(String, String)> {
+/// Per object type and activity, how many objects take part, and whether one takes part twice.
+fn participation(log: &SlimLinkedOCEL) -> HashMap<(String, String), (usize, bool)> {
     let mut seen: HashMap<(u32, usize), u32> = HashMap::new();
-    let mut out = HashSet::new();
+    let mut out: HashMap<(String, String), (usize, bool)> = HashMap::new();
     for e in log.get_all_evs() {
         let ev = e.get_ev(log);
         let mut last = None;
@@ -217,11 +213,18 @@ fn repeated(log: &SlimLinkedOCEL) -> HashSet<(String, String)> {
             last = Some(*o);
             let n = seen.entry((o.into_inner(), ev.event_type)).or_default();
             *n += 1;
-            if *n == 2 {
-                out.insert((
-                    log.get_ob_type_of(*o).to_string(),
-                    log.get_ev_type_of(e).to_string(),
-                ));
+            if *n <= 2 {
+                let cell = out
+                    .entry((
+                        log.get_ob_type_of(*o).to_string(),
+                        log.get_ev_type_of(e).to_string(),
+                    ))
+                    .or_default();
+                if *n == 1 {
+                    cell.0 += 1;
+                } else {
+                    cell.1 = true;
+                }
             }
         }
     }
@@ -234,8 +237,13 @@ type NonFlow<'a> = (Vec<&'a str>, BTreeMap<String, Vec<&'a str>>);
 /// Add an involvement place per involved cell and a copy of the carrier's net per implied cell,
 /// joined with what the type's own net has into one token.
 fn add_places(ocpn: &mut ObjectCentricPetriNet, full_log: &SlimLinkedOCEL, result: &ReflowResult) {
-    let repeats = repeated(full_log);
-    let orders: HashSet<usize> = result.orderings.iter().map(|(t, _, _)| *t).collect();
+    let participation = participation(full_log);
+    let repeats = |t: &str, a: &str| {
+        participation
+            .get(&(t.to_string(), a.to_string()))
+            .is_some_and(|(_, repeated)| *repeated)
+    };
+    let shows: HashSet<usize> = result.stated.iter().map(|(t, _, _)| *t).collect();
     let mut by_type: BTreeMap<&str, NonFlow<'_>> = BTreeMap::new();
     for cell in result.cells.iter().filter(|c| c.state != CellState::Flow) {
         let entry = by_type.entry(cell.object_type.as_str()).or_default();
@@ -243,10 +251,10 @@ fn add_places(ocpn: &mut ObjectCentricPetriNet, full_log: &SlimLinkedOCEL, resul
             .object_types
             .iter()
             .position(|t| *t == cell.object_type);
-        // A mapped copy states the carrier's ordering for the type, so it needs a type that
-        // orders something. Every other non-flow cell is drawn as an involvement.
+        // A mapped copy states the carrier's behavior for the type, so it needs a type that
+        // shows a fact. Every other non-flow cell is drawn as an involvement.
         let carrier = carrier(result, &cell.activity, &cell.object_type)
-            .filter(|_| t.is_some_and(|t| orders.contains(&t)));
+            .filter(|_| t.is_some_and(|t| shows.contains(&t)));
         match carrier {
             Some(c) => entry.1.entry(c).or_default().push(cell.activity.as_str()),
             None => entry.0.push(cell.activity.as_str()),
@@ -272,9 +280,7 @@ fn add_places(ocpn: &mut ObjectCentricPetriNet, full_log: &SlimLinkedOCEL, resul
             let Some(source) = flow_nets.get(carrier) else {
                 continue;
             };
-            let repeatable = activities
-                .iter()
-                .any(|a| repeats.contains(&(object_type.to_string(), a.to_string())));
+            let repeatable = activities.iter().any(|a| repeats(object_type, a));
             branches.push(copy_projected(
                 &mut net.net,
                 source,
@@ -291,15 +297,34 @@ fn add_places(ocpn: &mut ObjectCentricPetriNet, full_log: &SlimLinkedOCEL, resul
         let (initial, final_) = bracket(&mut net.net, branches);
         net.initial_marking = initial;
         net.final_marking = final_;
+        let objects = full_log.get_obs_of_type(object_type).count();
         for a in involved {
             let transition = net.net.add_transition(Some(a.to_string()), None);
-            let place = net.net.add_place(Some(INVOLVED_PLACE.to_string()));
+            let start = net.net.add_place(Some(INVOLVED_PLACE.to_string()));
             net.net
-                .add_arc(ArcType::place_to_transition(place, transition), None);
+                .add_arc(ArcType::place_to_transition(start, transition), None);
+            net.initial_marking.add(start, 1);
+            if repeats(object_type, a) {
+                net.net
+                    .add_arc(ArcType::transition_to_place(transition, start), None);
+                net.final_marking.add(start, 1);
+                continue;
+            }
+            // No object takes part twice, so the activity happens at most once per object.
+            let end = net.net.add_place(Some(INVOLVED_PLACE.to_string()));
             net.net
-                .add_arc(ArcType::transition_to_place(transition, place), None);
-            net.initial_marking.add(place, 1);
-            net.final_marking.add(place, 1);
+                .add_arc(ArcType::transition_to_place(transition, end), None);
+            net.final_marking.add(end, 1);
+            let takers = participation
+                .get(&(object_type.to_string(), a.to_string()))
+                .map_or(0, |(n, _)| *n);
+            if takers < objects {
+                let skip = net.net.add_transition(None, None);
+                net.net
+                    .add_arc(ArcType::place_to_transition(start, skip), None);
+                net.net
+                    .add_arc(ArcType::transition_to_place(skip, end), None);
+            }
         }
         net.reduce_silent_transitions();
         ocpn.nets.insert(object_type.to_string(), net);
@@ -315,10 +340,8 @@ fn transition_by_label(net: &PetriNet, label: &str) -> Option<TransitionID> {
 /// Copy `source` into `net`, with every transition outside `observable` silent, and return the
 /// copy's initial and final places.
 ///
-/// Every place is kept, so the copy states the source's language projected onto `observable`. An
-/// observable transition the net already has is reused, so the flow and the copy synchronize.
-/// If `repeatable`, a silent transition leads from the end back to the start, as one object of
-/// the type may gather several carrier objects.
+/// Observable transitions the net already has are reused, so the flow and the copy synchronize.
+/// If `repeatable`, a silent transition loops back, as one object may gather several carriers.
 fn copy_projected(
     net: &mut PetriNet,
     source: &AcceptingPetriNet,
@@ -374,8 +397,7 @@ fn copy_projected(
     (starts, ends)
 }
 
-/// Join branches into one component with one start and one end place: a silent fork starts all
-/// of them and a silent join waits for all of them, so one object runs every branch.
+/// Join branches between a silent fork and a silent join, so one object runs every branch.
 fn bracket(
     net: &mut PetriNet,
     mut branches: Vec<(Vec<PlaceID>, Vec<PlaceID>)>,
@@ -416,8 +438,7 @@ mod drawing {
     use crate::visualization::ocpn::{OcpnBuildOptions, OcpnStyle};
     use crate::visualization::{ElementStyle, StyleOverrides, VisualizationError};
 
-    /// What [`crate::visualization::ocpn`] draws an [`AnnotatedOcpn`] from: the net, build
-    /// options with a badge per non-flow cell, and dashed borders for the added places.
+    /// What [`crate::visualization::ocpn`] draws an [`AnnotatedOcpn`] from.
     #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
     #[cfg_attr(feature = "bindings", derive(JsonSchema))]
     pub struct AnnotatedOcpnDrawing {
@@ -430,8 +451,7 @@ mod drawing {
     }
 
     impl AnnotatedOcpn {
-        /// The net, its badges and the style of its added places, for the
-        /// [`crate::visualization::ocpn`] functions and bindings.
+        /// The net, its badges and the style of its added places.
         pub fn drawing(&self) -> AnnotatedOcpnDrawing {
             let (ocpn, place_index) = self.ocpn.to_json_form_indexed();
             let badges = self

@@ -125,12 +125,11 @@ pub fn untag(locel: &SlimLinkedOCEL) -> Cow<'_, SlimLinkedOCEL> {
     }))
 }
 
-/// Tag a log: the recorded participations for which `flows` holds keep their qualifier, the
-/// others get the [`NON_FLOW_PREFIX`], and `added` is added as flowing participations.
+/// Tag a log: recorded participations where `flows` holds keep their qualifier, the others get
+/// the [`NON_FLOW_PREFIX`]. `added` is added as flowing participations.
 ///
-/// `flows` gets the event's native type index and the object. Tags the log already carries are
-/// replaced, and participations it marks as added are dropped first. With `flow_only`, the
-/// non-flow participations are removed instead, which gives the flow projection of the tagging.
+/// `flows` gets the event's native type index and the object. Existing tags and added
+/// participations are replaced. With `flow_only`, non-flow participations are removed instead.
 pub(crate) fn tag_log(
     locel: &SlimLinkedOCEL,
     mut flows: impl FnMut(usize, ObjectIndex) -> bool,

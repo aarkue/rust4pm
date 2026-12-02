@@ -1,6 +1,5 @@
-//! The object schema: functions between object types, read
-//! off the object-to-object relation (recorded) or forced by co-participation (derived), and
-//! closed under composition.
+//! The object schema: functions between object types, read off the object-to-object relation
+//! (recorded) or forced by co-participation (derived), and closed under composition.
 
 use std::collections::{BTreeMap, HashMap};
 
@@ -21,11 +20,9 @@ pub(crate) const MAX_FUNCTIONS_PER_PAIR: usize = 8;
 /// No image.
 pub(crate) const NONE: u32 = u32::MAX;
 
-/// Pairs of objects, by their positions among the objects of their types.
 type ObjectPairs = Vec<(u32, u32)>;
 
-/// A function between the objects of two types: for each source object, by its position among
-/// the objects of its type, the position of its image, or [`NONE`].
+/// For each source object, by position within its type, the position of its image or [`NONE`].
 pub(crate) type Func = Vec<u32>;
 
 /// A relation between the objects of two types as adjacency lists over positions.
@@ -57,8 +54,7 @@ impl Relation {
     }
 }
 
-/// One recorded object-to-object relation between two types under one qualifier, read in one
-/// direction.
+/// One recorded object-to-object relation under one qualifier, read in one direction.
 #[derive(Debug, Clone)]
 pub(crate) struct RecordedRelation {
     pub(crate) qualifier: String,
@@ -67,7 +63,7 @@ pub(crate) struct RecordedRelation {
     pub(crate) relation: Relation,
 }
 
-/// A function of the schema before composition, as expansion's routes start from.
+/// A function of the schema before composition.
 #[derive(Debug, Clone)]
 pub(crate) struct BaseMap {
     pub(crate) source: Ot,
@@ -75,14 +71,13 @@ pub(crate) struct BaseMap {
     pub(crate) f: Func,
 }
 
-/// The object schema closed under composition, indexed for the reconstruction checks.
 #[derive(Debug, Clone)]
 pub(crate) struct Schema {
-    /// Recorded functions (one per qualifier and direction) and derived ones, in that order.
+    /// Recorded functions (one per qualifier and direction), then derived ones.
     pub(crate) base: Vec<BaseMap>,
-    /// The functions per pair of types, base and composed.
+    /// Base and composed functions per pair of types.
     pub(crate) functions: BTreeMap<(Ot, Ot), Vec<Func>>,
-    /// For each function of `functions`, the size of the preimage of every target object.
+    /// Per function of `functions`, the preimage size of every target object.
     pub(crate) preimage_sizes: BTreeMap<(Ot, Ot), Vec<Vec<u32>>>,
     /// Recorded relations per pair of types, each qualifier in both directions.
     pub(crate) recorded: BTreeMap<(Ot, Ot), Vec<RecordedRelation>>,
@@ -124,7 +119,6 @@ impl Schema {
     }
 }
 
-/// Recorded object-to-object edges `(source, target, qualifier)`.
 fn o2o_edges(locel: &SlimLinkedOCEL) -> Vec<(u32, u32, String)> {
     let mut out = Vec::new();
     for o in locel.get_all_obs() {
@@ -186,7 +180,7 @@ fn recorded_functions(view: &LogView, edges: &[(u32, u32, String)]) -> Vec<BaseM
     out
 }
 
-/// What the running intersection of one source object's target objects holds so far.
+/// The running intersection of one source object's target objects.
 #[derive(Clone)]
 enum Cand {
     One(u32),
@@ -194,9 +188,8 @@ enum Cand {
     Dead,
 }
 
-/// Derived functions, in one pass over the events: per source object and target type, the
-/// intersection of the target objects of the events naming both. A source object enters the
-/// function where the intersection holds exactly one object.
+/// Derived functions: per source object and target type, the intersection of the target objects
+/// of the events involving both. A source object maps where the intersection is one object.
 fn derived_functions(view: &LogView) -> Vec<BaseMap> {
     let n_types = view.types.len();
     let eligible: Vec<bool> = view
@@ -279,12 +272,10 @@ fn derived_functions(view: &LogView) -> Vec<BaseMap> {
     out
 }
 
-/// Close the functions under composition, keeping at most [`MAX_FUNCTIONS_PER_PAIR`] distinct
-/// ones per pair.
+/// Close the functions under composition, keeping at most [`MAX_FUNCTIONS_PER_PAIR`] per pair.
 ///
-/// Which composition reaches a pair first decides which functions are kept once the cap is hit,
-/// so pairs are visited in a fixed order. A round only composes what the round before could not:
-/// pairs of functions at least one of which it added.
+/// Pairs are visited in a fixed order, as it decides which functions the cap keeps. A round
+/// only composes pairs of functions at least one of which the round before added.
 fn compose(base: &[BaseMap]) -> BTreeMap<(Ot, Ot), Vec<Func>> {
     let mut by_pair: BTreeMap<(Ot, Ot), Vec<Func>> = BTreeMap::new();
     for m in base {
@@ -293,7 +284,7 @@ fn compose(base: &[BaseMap]) -> BTreeMap<(Ot, Ot), Vec<Func>> {
             fs.push(m.f.clone());
         }
     }
-    // Per pair, how many of its functions the round before found.
+    // Per pair, how many of its functions existed before the last round.
     let mut old: HashMap<(Ot, Ot), usize> = HashMap::new();
     for _ in 0..COMPOSITION_ROUNDS {
         let mut from: HashMap<Ot, Vec<(Ot, &Vec<Func>)>> = HashMap::new();
@@ -340,8 +331,7 @@ fn compose(base: &[BaseMap]) -> BTreeMap<(Ot, Ot), Vec<Func>> {
     by_pair
 }
 
-/// The recorded object-to-object relations per pair of types, each qualifier read in both
-/// directions.
+/// Each qualifier is read in both directions.
 fn recorded_relations(
     view: &LogView,
     edges: &[(u32, u32, String)],
@@ -440,8 +430,7 @@ mod tests {
         by_pair
     }
 
-    /// Random partial functions between four types of five objects, many enough that some pairs
-    /// reach the cap.
+    /// Random partial functions, many enough that some pairs reach the cap.
     #[test]
     fn composing_only_new_functions_keeps_the_same_ones() {
         let mut state: u64 = 0x2545_f491_4f6c_dd1d;

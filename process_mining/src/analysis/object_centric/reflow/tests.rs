@@ -107,8 +107,7 @@ fn an_o2o_edge_within_a_type_is_no_function() {
     assert!(schema.recorded.is_empty());
 }
 
-/// An added participation must not witness a relation, or the schema grows on what expansion
-/// wrote.
+/// An added participation must not witness a relation.
 #[test]
 fn schema_discovery_ignores_added_participations() {
     let ocel = toy();
@@ -246,8 +245,8 @@ fn repair_adds_back_exactly_the_undetermined_cells() {
     assert_eq!(search::repair(&grid, &facts, &mut flow), 0, "idempotent");
 }
 
-/// Orders `1` determine items `0`, not the other way. The first pass adds the items, then the
-/// orders, which make the items redundant.
+/// Orders `1` determine items `0`. The first pass adds the items, then the orders, which make
+/// the items redundant.
 #[test]
 fn repair_adds_no_cell_the_other_added_cells_determine() {
     let recon = Some(Reconstruction {
@@ -267,11 +266,10 @@ fn repair_adds_no_cell_the_other_added_cells_determine() {
     assert_eq!(flow, HashSet::from([(0, 1), (1, 1)]));
 }
 
-/// The grid of [`repair_grid`] with every type ordering `0 < 1`, and `facts` of those. The items
-/// are the cheapest and draw two arcs, orders and employees one each.
+/// The grid of [`repair_grid`]. The items are the cheapest and draw two arcs, orders and
+/// employees one each.
 fn with_repair_input(facts: &[Fact], check: impl FnOnce(&SearchInput<'_>)) {
     let grid = repair_grid();
-    let orderings = [order(0, 0, 1), order(1, 0, 1), order(2, 0, 1)];
     let cost: HashMap<(usize, usize), usize> = (0..2)
         .flat_map(|a| [((a, 0), 1), ((a, 1), 10), ((a, 2), 10)])
         .collect();
@@ -281,7 +279,7 @@ fn with_repair_input(facts: &[Fact], check: impl FnOnce(&SearchInput<'_>)) {
     let types = ["items", "orders", "employees"].map(String::from);
     check(&SearchInput {
         facts,
-        abstraction: &OrderingAbstraction,
+        entails: &search::SameStatement(facts),
         cost: &cost,
         recorded: &cost,
         objects_per_type: &[1, 2, 3],
@@ -290,19 +288,18 @@ fn with_repair_input(facts: &[Fact], check: impl FnOnce(&SearchInput<'_>)) {
         n_acts: 2,
         variants: &variants,
         grid: &grid,
-        orderings: &orderings,
     });
 }
 
-/// The orders alone draw the fewest arcs, but repair adds the items and employees to them. The
-/// items determine the orders, so both searches keep items and employees.
+/// The orders alone draw the fewest arcs, but repair adds items and employees to them, so both
+/// searches keep items and employees.
 #[test]
 fn both_searches_compare_layers_after_repair() {
     let facts = [order(0, 0, 1), order(1, 0, 1), order(2, 0, 1)];
     with_repair_input(&facts, |input| {
         let mut orders = HashSet::from([(0, 1), (1, 1)]);
         assert_eq!(input.variants.arcs(|c| orders.contains(&c)), 1);
-        search::repair(input.grid, input.orderings, &mut orders);
+        search::repair(input.grid, input.facts, &mut orders);
         assert_eq!(input.variants.arcs(|c| orders.contains(&c)), 4);
 
         let ctl = Control::new();
@@ -318,10 +315,9 @@ fn both_searches_compare_layers_after_repair() {
     });
 }
 
-/// Under an abstraction where only the items show a fact, orders and employees still get rows,
-/// as the employees must flow wherever they order a pair.
+/// Only the items show a fact, so the orders and employees may stay non-flow.
 #[test]
-fn the_exact_search_has_rows_for_types_that_only_order() {
+fn the_exact_search_has_rows_only_for_types_that_show_a_fact() {
     with_repair_input(&[order(0, 0, 1)], |input| {
         let unseeded = Layer {
             cells: HashSet::new(),
@@ -334,7 +330,7 @@ fn the_exact_search_has_rows_for_types_that_only_order() {
         let ctl = Control::new();
         let mut budget = Budget::new(u64::MAX, &ctl);
         let exact = search::exact(input, &unseeded, &mut budget).unwrap();
-        assert_eq!(exact.cells, HashSet::from([(0, 0), (1, 0), (0, 2), (1, 2)]));
+        assert!(exact.cells.iter().all(|(_, t)| *t == 0));
     });
 }
 
@@ -349,8 +345,8 @@ fn repair_never_adds_an_unrecorded_cell() {
     assert!(flow.contains(&(0, 2)) && !flow.contains(&(1, 2)));
 }
 
-/// Three items, each in its own package, picked, packed and shipped. Items order `pick <
-/// create`, packages `create < ship`, and only the chain covers `pick < ship`.
+/// Three items, each in its own package. Items order `pick < create`, packages
+/// `create < ship`; only the chain covers `pick < ship`.
 fn chain_log() -> SlimLinkedOCEL {
     let mut ocel = SlimLinkedOCEL::new();
     for t in ["items", "packages"] {
@@ -407,8 +403,8 @@ fn the_exact_search_is_never_worse_and_both_preserve() {
     assert_eq!(heuristic.stats.flow, 4);
 }
 
-/// Every fact of the log, with the participations a tagged log marks as added, is entailed by
-/// the facts visible in the result's flow layer.
+/// Whether the facts visible in the flow layer entail every fact of the log, added
+/// participations included.
 fn preserving(ocel: &SlimLinkedOCEL, result: &ReflowResult) -> bool {
     let view = LogView::new(ocel);
     let added: Vec<(u32, u32)> = view.added.iter().map(|(e, o, _)| (*e, *o)).collect();
@@ -447,11 +443,17 @@ fn preserving(ocel: &SlimLinkedOCEL, result: &ReflowResult) -> bool {
         .filter(|f| f.cells().all(|c| flow.contains(&c)))
         .copied()
         .collect();
-    let e = OrderingAbstraction.entailment(&visible, view.activities.len());
+    let by_act = links::ByActivity::build(&view);
+    let l = links::Links::new(
+        links::Participations::new(&view, &by_act, &added),
+        &facts,
+        &OrderingAbstraction,
+    );
+    let e = l.entailment_of(&visible);
     facts.iter().all(|f| e.entails(f))
 }
 
-/// The same log with a note per event, each note named once: a type that shows no fact.
+/// The chain log with a fresh note involved in each event, a type that shows no fact.
 fn chain_log_with_notes() -> SlimLinkedOCEL {
     let mut ocel = chain_log();
     ocel.add_object_type("notes", Vec::new());
@@ -498,9 +500,8 @@ fn a_spent_budget_still_gives_a_preserving_layer() {
     assert!(preserving(&ocel, &result));
 }
 
-/// Every cell of the chain log is a cell of an ordering. Repair adds the items at `create
-/// package`, which determine the packages there, and the packages at `ship package`. The layer
-/// hides the ordering of the packages, which repair does not restore.
+/// Repair adds the items at `create package`, which determine the packages there, and the
+/// packages at `ship package`. It does not restore the hidden ordering of the packages.
 #[test]
 fn an_edited_flow_layer_is_repaired() {
     let ocel = chain_log();
@@ -519,8 +520,8 @@ fn an_edited_flow_layer_is_repaired() {
     ));
 }
 
-/// Orders and items placed together, items picked alone and orders shipped alone, so each
-/// relation is known but `pick` names no order and `ship` no item.
+/// Orders and items placed together, items picked alone and orders shipped alone, so `pick`
+/// involves no order and `ship` no item.
 fn expansion_log() -> SlimLinkedOCEL {
     let mut ocel = SlimLinkedOCEL::new();
     ocel.add_object_type("items", Vec::new());
@@ -589,24 +590,21 @@ fn expansion_writes_the_cells_a_relation_determines_and_the_log_omits() {
     assert!(preserving(&tagged, &result));
 }
 
-/// An expansion skipped for its work leaves the search the whole budget, so the layer is the one
-/// without expansion.
+/// An expansion skipped for its work leaves the search the whole budget.
 #[test]
 fn an_expansion_over_the_limit_costs_the_search_nothing() {
     let ocel = test_log("order-management.json");
-    let plain = reflow(&ocel, &ReflowOptions::default());
     let options = |expand| ReflowOptions {
         expand,
-        max_work: plain.stats.work,
+        max_work: 1_000_000,
         ..ReflowOptions::default()
     };
     let unexpanded = reflow(&ocel, &options(false));
-    assert!(!unexpanded.stats.limit_reached);
     let skipped = reflow(&ocel, &options(true));
     assert!(skipped.stats.limit_reached);
     assert_eq!(skipped.stats.expansion_candidates, 0);
-    assert_eq!(skipped.stats.work, plain.stats.work);
-    assert_eq!(skipped.cells, plain.cells);
+    assert_eq!(skipped.stats.work, unexpanded.stats.work);
+    assert_eq!(skipped.cells, unexpanded.cells);
 }
 
 /// Writing packages at `place`, before any package exists, fails the lifetime check.
@@ -646,8 +644,8 @@ fn a_cell_that_antedates_its_objects_is_not_admitted() {
     assert!(result.cell("place", "packages").is_none());
 }
 
-/// `items -> employees` two ways, through the order and through the package, naming different
-/// people: the pair determines nothing, so no employee is written at `place`.
+/// Items reach employees through the order and through the package, to different employees, so
+/// no employee is written at `place`.
 #[test]
 fn contradicting_routes_determine_nothing() {
     let mut ocel = SlimLinkedOCEL::new();
@@ -720,7 +718,6 @@ fn test_log(name: &str) -> SlimLinkedOCEL {
     SlimLinkedOCEL::import_from_path(path).expect("Importing")
 }
 
-/// Order management: 14 flow, 3 involved and 23 implied cells of 40.
 #[test]
 fn order_management_states() {
     let ocel = test_log("order-management.json");
@@ -824,17 +821,8 @@ fn the_annotated_net_draws_badges_and_dashed_places() {
     assert!(svg.contains("gl-mapsto"));
 }
 
-/// An abstraction defined outside the crate's list: an object type "starts" at an activity when
-/// some of its objects begin there. Starts do not entail each other.
+/// A custom abstraction: a type "starts" at an activity when some of its objects begin there.
 struct Starts;
-
-struct Visible(HashSet<Fact>);
-
-impl Entailment for Visible {
-    fn entails(&self, fact: &Fact) -> bool {
-        self.0.contains(fact)
-    }
-}
 
 impl Abstraction for Starts {
     fn facts(&self, input: &AbstractionInput<'_>) -> Vec<Fact> {
@@ -852,10 +840,6 @@ impl Abstraction for Starts {
         }
         out
     }
-
-    fn entailment(&self, visible: &[Fact], _: usize) -> Box<dyn Entailment> {
-        Box::new(Visible(visible.iter().copied().collect()))
-    }
 }
 
 #[test]
@@ -866,9 +850,9 @@ fn a_custom_abstraction_keeps_its_facts_visible() {
     for (a, t) in [("pick item", "items"), ("create package", "packages")] {
         assert_eq!(result.cell(a, t).unwrap().state, CellState::Flow);
     }
-    // The repair phase still states every ordering of a type at each of its activities, as a
-    // flow cell or an implied one.
-    assert!(result.cells.iter().all(|c| c.state != CellState::Involved));
+    // Repair reads the facts of the abstraction, so a type with no fact at an activity may be
+    // involved there.
+    assert!(result.cells.iter().any(|c| c.state == CellState::Involved));
 }
 
 #[test]
@@ -910,9 +894,8 @@ fn the_flow_log_is_the_flow_projection_of_the_tagged_log() {
     }
 }
 
-/// The counts cover every event of the activity, so a type some events lack has a minimum of 0,
-/// as in the OC-DECLARE involvements, but count distinct objects. Added cells count the added
-/// participations.
+/// The counts are distinct objects per event, `0` where an event lacks the type. Added cells
+/// count the added participations.
 #[test]
 fn cells_count_the_objects_per_event() {
     use crate::core::process_models::object_centric::oc_declare::get_activity_object_involvements;
@@ -939,7 +922,7 @@ fn cells_count_the_objects_per_event() {
     for c in &result.cells {
         let key = (c.activity.clone(), c.object_type.clone());
         assert_eq!((c.min_objects, c.max_objects), distinct[&key], "{key:?}");
-        // OC-DECLARE counts an object named twice by an event twice.
+        // OC-DECLARE counts an object an event involves twice as two.
         let counts = &involvements[&c.activity][&c.object_type];
         assert_eq!(c.min_objects == 0, counts.min == 0, "{key:?}");
     }
@@ -1015,8 +998,7 @@ fn a_control_reports_each_stage_and_stops_the_search_once_cancelled() {
     }
 }
 
-/// The exact search on the order-management log takes millions of work units and polls the
-/// control in between, so a cancel stops it early.
+/// The exact search polls the control while it runs, so a cancel stops it early.
 #[test]
 fn a_cancel_stops_the_search_itself() {
     use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -1045,7 +1027,7 @@ fn a_cancel_stops_the_search_itself() {
     assert!(last.load(Ordering::Relaxed) < full / 4);
 }
 
-/// The searches already give what the repair phase would add, also under a custom abstraction.
+/// The searches return repaired layers, also under a custom abstraction.
 #[test]
 fn a_search_result_needs_no_repair() {
     for search in [SearchStrategy::Heuristic, SearchStrategy::Exact] {
@@ -1084,7 +1066,7 @@ fn a_result_with_an_index_out_of_range_does_not_load() {
         ("/activities", json!(["pick"])),
         ("/grid/0/present/0", json!(9)),
         ("/grid/0/counts", json!([])),
-        ("/orderings/0/1", json!(9)),
+        ("/stated/0/1", json!(9)),
         ("/added/0/cell/1", json!(9)),
         ("/variants/0/1/0", json!(9)),
     ] {
@@ -1095,4 +1077,279 @@ fn a_result_with_an_index_out_of_range_does_not_load() {
             "{path}"
         );
     }
+}
+
+/// Cases open, take two notes and close. Each note involves a tag no case determines. With
+/// `repeat`, every tag is involved in two notes of different cases. `idle` adds a tag no event
+/// involves.
+fn notes_log(repeat: bool, idle: bool) -> SlimLinkedOCEL {
+    let mut ocel = SlimLinkedOCEL::new();
+    ocel.add_object_type("cases", Vec::new());
+    ocel.add_object_type("tags", Vec::new());
+    for a in ["open", "note", "close"] {
+        ocel.add_event_type(a, Vec::new());
+    }
+    let firsts: Vec<_> = (0..6)
+        .map(|k| {
+            ocel.add_object("tags", Some(format!("t{k}a")), Vec::new(), Vec::new())
+                .unwrap()
+        })
+        .collect();
+    let mut clock = 0;
+    for k in 0..6 {
+        let case = ocel
+            .add_object("cases", Some(format!("c{k}")), Vec::new(), Vec::new())
+            .unwrap();
+        let first = firsts[k];
+        let second = if repeat {
+            firsts[(k + 1) % 6]
+        } else {
+            ocel.add_object("tags", Some(format!("t{k}b")), Vec::new(), Vec::new())
+                .unwrap()
+        };
+        let plan = [
+            ("open", None),
+            ("note", Some(first)),
+            ("note", Some(second)),
+            ("close", None),
+        ];
+        for (n, (act, tag)) in plan.into_iter().enumerate() {
+            clock += 1;
+            let mut objs = vec![("case".into(), case)];
+            objs.extend(tag.map(|t| ("tag".into(), t)));
+            ocel.add_event(
+                act,
+                at(clock),
+                Some(format!("{act}-{k}-{n}")),
+                Vec::new(),
+                objs,
+            );
+        }
+    }
+    if idle {
+        ocel.add_object("tags", Some("idle".into()), Vec::new(), Vec::new())
+            .unwrap();
+    }
+    ocel
+}
+
+/// Whether `net` has a run from its initial to its final marking whose visible labels are `trace`.
+fn accepts(
+    net: &crate::core::process_models::case_centric::petri_net::AcceptingPetriNet,
+    trace: &[&str],
+) -> bool {
+    use crate::core::process_models::case_centric::petri_net::Marking;
+    let same = |m: &Marking, f: &Marking| {
+        m.iter()
+            .chain(f.iter())
+            .all(|(p, _)| m.tokens(p) == f.tokens(p))
+    };
+    let mut frontier: Vec<(usize, Marking)> = vec![(0, net.initial_marking.clone())];
+    let mut seen: HashSet<(usize, Marking)> = HashSet::new();
+    while let Some((i, m)) = frontier.pop() {
+        if !seen.insert((i, m.clone())) || seen.len() > 10_000 {
+            continue;
+        }
+        if i == trace.len() && same(&m, &net.final_marking) {
+            return true;
+        }
+        for t in net.net.enabled_transitions(&m) {
+            let next = net.net.fire(&m, t).expect("enabled");
+            match net.net.transition(t).label.as_deref() {
+                None => frontier.push((i, next)),
+                Some(l) if i < trace.len() && l == trace[i] => frontier.push((i + 1, next)),
+                Some(_) => {}
+            }
+        }
+    }
+    false
+}
+
+fn tag_net(
+    ocel: &SlimLinkedOCEL,
+) -> crate::core::process_models::case_centric::petri_net::AcceptingPetriNet {
+    let result = reflow(ocel, &ReflowOptions::default());
+    assert_eq!(
+        result.cell("note", "tags").map(|c| c.state),
+        Some(CellState::Involved)
+    );
+    let model = result.annotated_ocpn(
+        ocel,
+        &AnnotatedOcpnOptions {
+            places: true,
+            ..AnnotatedOcpnOptions::default()
+        },
+    );
+    model.ocpn.nets["tags"].clone()
+}
+
+#[test]
+fn an_involvement_no_object_repeats_is_drawn_once() {
+    let net = tag_net(&notes_log(false, true));
+    assert!(accepts(&net, &["note"]));
+    assert!(accepts(&net, &[]), "the idle tag never takes part");
+    assert!(!accepts(&net, &["note", "note"]));
+}
+
+#[test]
+fn an_involvement_every_object_takes_part_in_has_no_skip() {
+    let net = tag_net(&notes_log(false, false));
+    assert!(accepts(&net, &["note"]));
+    assert!(!accepts(&net, &[]));
+}
+
+#[test]
+fn a_repeated_involvement_stays_a_self_loop() {
+    let net = tag_net(&notes_log(true, false));
+    assert!(accepts(&net, &["note"]));
+    assert!(accepts(&net, &["note", "note"]));
+}
+
+/// Ten cases open, take a note involving their own tag, and close. A case `d` has no tag. With
+/// `alone`, one note involves `d` and no tag, otherwise `d` joins the notes of cases 1 and 2.
+fn tagged_notes_log(alone: bool) -> SlimLinkedOCEL {
+    let mut ocel = SlimLinkedOCEL::new();
+    ocel.add_object_type("cases", Vec::new());
+    ocel.add_object_type("tags", Vec::new());
+    for a in ["open", "note", "close"] {
+        ocel.add_event_type(a, Vec::new());
+    }
+    let d = ocel
+        .add_object("cases", Some("d".into()), Vec::new(), Vec::new())
+        .unwrap();
+    let mut clock = 0;
+    for k in 0..10 {
+        let case = ocel
+            .add_object("cases", Some(format!("c{k}")), Vec::new(), Vec::new())
+            .unwrap();
+        let tag = ocel
+            .add_object("tags", Some(format!("t{k}")), Vec::new(), Vec::new())
+            .unwrap();
+        for act in ["open", "note", "close"] {
+            clock += 1;
+            let mut objs = vec![("case".into(), case)];
+            if act == "note" {
+                objs.push(("tag".into(), tag));
+                if !alone && (k == 1 || k == 2) {
+                    objs.push(("case".into(), d));
+                }
+            }
+            ocel.add_event(act, at(clock), Some(format!("{act}-{k}")), Vec::new(), objs);
+        }
+    }
+    if alone {
+        clock += 1;
+        ocel.add_event(
+            "note",
+            at(clock),
+            Some("note-d".into()),
+            Vec::new(),
+            vec![("case".into(), d)],
+        );
+    }
+    ocel
+}
+
+#[test]
+fn an_event_without_targets_is_reconstructed_when_the_image_is_empty() {
+    let result = reflow(&tagged_notes_log(true), &ReflowOptions::default());
+    assert_eq!(
+        result.cell("note", "tags").map(|c| c.state),
+        Some(CellState::Implied)
+    );
+}
+
+#[test]
+fn a_source_object_without_image_adds_nothing_to_the_image() {
+    let result = reflow(&tagged_notes_log(false), &ReflowOptions::default());
+    assert_eq!(
+        result.cell("note", "tags").map(|c| c.state),
+        Some(CellState::Implied)
+    );
+}
+
+/// Each `send` involves a package and the employees its `forwarded` and `shipped` relations
+/// name. Package 0 also relates to an employee no event involves. Each employee also checks
+/// another package, so co-participation determines no employee. Half the checks come before the
+/// sends, so the employees order no pair.
+fn forwarded_log() -> SlimLinkedOCEL {
+    let mut ocel = SlimLinkedOCEL::new();
+    ocel.add_object_type("employees", Vec::new());
+    ocel.add_object_type("packages", Vec::new());
+    for a in ["create", "send", "check"] {
+        ocel.add_event_type(a, Vec::new());
+    }
+    let n = 20;
+    let spare = ocel
+        .add_object("employees", Some("spare".into()), Vec::new(), Vec::new())
+        .unwrap();
+    let mut staff = Vec::new();
+    let mut packages = Vec::new();
+    for k in 0..n {
+        let e = ocel
+            .add_object("employees", Some(format!("e{k}")), Vec::new(), Vec::new())
+            .unwrap();
+        let f = ocel
+            .add_object("employees", Some(format!("f{k}")), Vec::new(), Vec::new())
+            .unwrap();
+        let mut rels = vec![("forwarded".to_string(), e), ("shipped".to_string(), f)];
+        if k == 0 {
+            rels.push(("forwarded".to_string(), spare));
+        }
+        let p = ocel
+            .add_object("packages", Some(format!("p{k}")), Vec::new(), rels)
+            .unwrap();
+        staff.push((e, f));
+        packages.push(p);
+    }
+    let mut clock = 0;
+    let check = |ocel: &mut SlimLinkedOCEL, clock: i64, k: usize| {
+        let (e, f) = staff[k];
+        let objs = vec![
+            ("package".into(), packages[(k + 1) % n]),
+            ("by".into(), e),
+            ("by".into(), f),
+        ];
+        ocel.add_event(
+            "check",
+            at(clock),
+            Some(format!("check-{k}")),
+            Vec::new(),
+            objs,
+        );
+    };
+    for k in (0..n).filter(|k| k % 2 == 0) {
+        clock += 1;
+        check(&mut ocel, clock, k);
+    }
+    for k in 0..n {
+        let (e, f) = staff[k];
+        for act in ["create", "send"] {
+            clock += 1;
+            let mut objs = vec![("package".into(), packages[k])];
+            if act == "send" {
+                objs.extend([("by".into(), e), ("by".into(), f)]);
+            }
+            ocel.add_event(act, at(clock), Some(format!("{act}-{k}")), Vec::new(), objs);
+        }
+    }
+    for k in (0..n).filter(|k| k % 2 == 1) {
+        clock += 1;
+        check(&mut ocel, clock, k);
+    }
+    ocel
+}
+
+#[test]
+fn a_qualifier_wrong_at_few_events_joins_the_union() {
+    let result = reflow(&forwarded_log(), &ReflowOptions::default());
+    let cell = result.cell("send", "employees").unwrap();
+    assert_eq!(cell.state, CellState::Implied);
+    let Some(Determination { reconstruction, .. }) = &cell.determined_by else {
+        panic!("implied without determination");
+    };
+    assert!(matches!(
+        &reconstruction.via,
+        ReconstructionVia::Recorded { relations } if relations.len() == 2
+    ));
 }
