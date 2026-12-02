@@ -16,9 +16,9 @@ use super::super::{act_set::Act, log::EstLog};
 #[derive(Debug, Clone, PartialEq)]
 pub(crate) struct Ranks {
     /// `in_rank[a]`: position of `a` in `>_i` (ascending)
-    pub(crate) in_rank: Vec<u8>,
+    pub(crate) in_rank: Vec<u16>,
     /// `out_rank[a]`: position of `a` in `>_o` (ascending)
-    pub(crate) out_rank: Vec<u8>,
+    pub(crate) out_rank: Vec<u16>,
     /// Activities sorted by ascending `in_rank`
     pub(crate) by_in_rank: Vec<Act>,
     /// Activities sorted by ascending `out_rank`
@@ -26,7 +26,7 @@ pub(crate) struct Ranks {
 }
 
 /// Average first occurrence index of every activity, weighted by trace frequency
-pub(crate) fn average_first_occurrence<L: EstLog + ?Sized>(log: &L) -> Vec<f64> {
+pub(crate) fn average_first_occurrence<const W: usize, L: EstLog<W> + ?Sized>(log: &L) -> Vec<f64> {
     let n = log.num_activities();
     let mut sum = vec![0.0; n];
     let mut traces = vec![0u64; n];
@@ -48,7 +48,7 @@ pub(crate) fn average_first_occurrence<L: EstLog + ?Sized>(log: &L) -> Vec<f64> 
 }
 
 /// avgFOI ranks of the activities of `log`
-pub(crate) fn avg_foi_ranks<L: EstLog + ?Sized>(log: &L) -> Ranks {
+pub(crate) fn avg_foi_ranks<const W: usize, L: EstLog<W> + ?Sized>(log: &L) -> Ranks {
     let foi = average_first_occurrence(log);
     let names = log.activities();
     let n = names.len();
@@ -66,13 +66,13 @@ pub(crate) fn avg_foi_ranks<L: EstLog + ?Sized>(log: &L) -> Ranks {
             .total_cmp(&foi[b as usize])
             .then_with(|| names[a as usize].cmp(&names[b as usize]))
     });
-    let mut in_rank = vec![0u8; n];
-    let mut out_rank = vec![0u8; n];
+    let mut in_rank = vec![0u16; n];
+    let mut out_rank = vec![0u16; n];
     for (r, &a) in by_in_rank.iter().enumerate() {
-        in_rank[a as usize] = r as u8;
+        in_rank[a as usize] = r as u16;
     }
     for (r, &a) in by_out_rank.iter().enumerate() {
-        out_rank[a as usize] = r as u8;
+        out_rank[a as usize] = r as u16;
     }
     Ranks {
         in_rank,

@@ -21,7 +21,7 @@ use super::super::{
     act_set::{Act, ActSet},
     place::Place,
 };
-use super::ordering::Ranks;
+use super::{interest::Interest, ordering::Ranks};
 
 /// Limits on the candidate places, `usize::MAX` for none
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -45,7 +45,7 @@ impl TreeLimits {
 
     /// Whether `place` satisfies the limits
     #[cfg(test)]
-    pub(crate) fn admits(&self, place: &Place) -> bool {
+    pub(crate) fn admits<const W: usize>(&self, place: &Place<W>) -> bool {
         place.depth() <= self.max_depth
             && place.input.len() <= self.max_in
             && place.output.len() <= self.max_out
@@ -54,13 +54,13 @@ impl TreeLimits {
 
 /// A node of the candidate tree
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) struct Node {
+pub(crate) struct Node<const W: usize> {
     /// The candidate place
-    pub(crate) place: Place,
+    pub(crate) place: Place<W>,
     /// Largest `>_i` rank in `I`
-    max_in_rank: u8,
+    max_in_rank: u16,
     /// Largest `>_o` rank in `O`
-    max_out_rank: u8,
+    max_out_rank: u16,
     /// Known to be overfed from its parent, so it is not replayed
     pub(crate) known_overfed: bool,
 }
@@ -74,24 +74,39 @@ pub(crate) struct NodeStatus {
     pub(crate) overfed: bool,
 }
 
-/// The complete candidate tree of a log, restricted by limits
-#[derive(Debug, Clone)]
+/// The complete candidate tree of a log, restricted by limits and, optionally, to λ-interesting
+/// places
+#[derive(Debug)]
 pub(crate) struct CandidateTree {
     ranks: Ranks,
     start: Act,
     end: Act,
     limits: TreeLimits,
+    interest: Option<Interest>,
 }
 
 impl CandidateTree {
-    /// The tree for activity `ranks`, start `start`, end `end` and `limits`
-    pub(crate) fn new(ranks: Ranks, start: Act, end: Act, limits: TreeLimits) -> Self {
+    /// The tree for activity `ranks`, start `start`, end `end` and `limits`, skipping subtrees
+    /// of places that are not interesting enough if `interest` is given
+    pub(crate) fn new(
+        ranks: Ranks,
+        start: Act,
+        end: Act,
+        limits: TreeLimits,
+        interest: Option<Interest>,
+    ) -> Self {
         CandidateTree {
             ranks,
             start,
             end,
             limits,
+            interest,
         }
+    }
+
+    /// Number of subtrees skipped because their root was not λ-interesting
+    pub(crate) fn interest_pruned(&self) -> u64 {
+        self.interest.as_ref().map_or(0, Interest::pruned)
     }
 
     /// The limits of the tree
@@ -101,7 +116,7 @@ impl CandidateTree {
     }
 
     /// Base roots `({i}|{o})`, ordered by the rank of `i` in `>_i`, then of `o` in `>_o`
-    pub(crate) fn roots(&self) -> Vec<Node> {
+    pub(crate) fn roots<const W: usize>(&self) -> Vec<Node<W>> {
         let mut roots = Vec::new();
         if self.limits.max_depth < 2 {
             return roots;
@@ -112,6 +127,9 @@ impl CandidateTree {
             }
             for &o in &self.ranks.by_out_rank {
                 if o == self.start {
+                    continue;
+                }
+                if self.interest.as_ref().is_some_and(|int| !int.root_ok(i, o)) {
                     continue;
                 }
                 roots.push(Node {
@@ -126,7 +144,7 @@ impl CandidateTree {
     }
 
     /// Activities that can be added to the postset of `node`
-    fn postset_extensions(&self, node: &Node) -> impl Iterator<Item = Act> + '_ {
+    fn postset_extensions<const W: usize>(&self, node: &Node<W>) -> impl Iterator<Item = Act> + '_ {
         let from = node.max_out_rank as usize + 1;
         let start = self.start;
         self.ranks.by_out_rank[from.min(self.ranks.by_out_rank.len())..]
@@ -136,7 +154,7 @@ impl CandidateTree {
     }
 
     /// Activities that can be added to the preset of `node`
-    fn preset_extensions(&self, node: &Node) -> impl Iterator<Item = Act> + '_ {
+    fn preset_extensions<const W: usize>(&self, node: &Node<W>) -> impl Iterator<Item = Act> + '_ {
         let from = node.max_in_rank as usize + 1;
         let end = self.end;
         self.ranks.by_in_rank[from.min(self.ranks.by_in_rank.len())..]
@@ -146,20 +164,31 @@ impl CandidateTree {
     }
 
     /// Whether some postset child of a node with output `O` at depth `depth` is admissible
-    fn postset_possible(&self, node: &Node, depth: usize) -> bool {
+    fn postset_possible<const W: usize>(&self, node: &Node<W>, depth: usize) -> bool {
         depth < self.limits.max_depth
             && node.place.output.len() < self.limits.max_out
             && self.postset_extensions(node).next().is_some()
     }
 
     /// The admissible children of `node`, given its status, postset children first
-    pub(crate) fn children(&self, node: &Node, status: NodeStatus) -> Vec<Node> {
+    pub(crate) fn children<const W: usize>(
+        &self,
+        node: &Node<W>,
+        status: NodeStatus,
+    ) -> Vec<Node<W>> {
         let mut out = Vec::new();
         let depth = node.place.depth();
         let place = node.place;
         // Postset children: (I | O ∪ {a}). All underfed if `node` is underfed.
         if !status.underfed && self.postset_possible(node, depth) {
             for a in self.postset_extensions(node) {
+                if self
+                    .interest
+                    .as_ref()
+                    .is_some_and(|int| !int.postset_child_ok(&place, a))
+                {
+                    continue;
+                }
                 out.push(Node {
                     place: Place::new(place.input, place.output.with(a)),
                     max_in_rank: node.max_in_rank,
@@ -180,6 +209,13 @@ impl CandidateTree {
                 return out;
             }
             for a in self.preset_extensions(node) {
+                if self
+                    .interest
+                    .as_ref()
+                    .is_some_and(|int| !int.preset_child_ok(&place, a))
+                {
+                    continue;
+                }
                 out.push(Node {
                     place: Place::new(place.input.with(a), place.output),
                     max_in_rank: self.ranks.in_rank[a as usize],
@@ -201,9 +237,9 @@ mod tests {
         evaluation::fitness::seq_log, log::EstLog, proposal::ordering::avg_foi_ranks,
     };
 
-    fn all_nodes(tree: &CandidateTree) -> Vec<Place> {
+    fn all_nodes(tree: &CandidateTree) -> Vec<Place<2>> {
         let mut out = Vec::new();
-        let mut stack: Vec<Node> = tree.roots().into_iter().rev().collect();
+        let mut stack: Vec<Node<2>> = tree.roots().into_iter().rev().collect();
         while let Some(n) = stack.pop() {
             out.push(n.place);
             let mut ch = tree.children(&n, NodeStatus::default());
@@ -215,7 +251,7 @@ mod tests {
 
     fn tree_for(limits: TreeLimits) -> (CandidateTree, usize) {
         let log = seq_log(&["a", "b"], &[("a b", 2), ("b a", 1)]);
-        let tree = CandidateTree::new(avg_foi_ranks(&log), log.start(), log.end(), limits);
+        let tree = CandidateTree::new(avg_foi_ranks(&log), log.start(), log.end(), limits, None);
         (tree, log.num_activities())
     }
 
@@ -225,7 +261,7 @@ mod tests {
         let (tree, _) = tree_for(TreeLimits::NONE);
         let nodes = all_nodes(&tree);
         assert_eq!(nodes.len(), 49);
-        let unique: HashSet<Place> = nodes.iter().copied().collect();
+        let unique: HashSet<Place<2>> = nodes.iter().copied().collect();
         assert_eq!(unique.len(), 49);
         assert!(nodes.iter().all(|p| p.is_valid()));
     }
@@ -239,9 +275,9 @@ mod tests {
                 max_out: o,
             };
             let (tree, _) = tree_for(limits);
-            let nodes: HashSet<Place> = all_nodes(&tree).into_iter().collect();
+            let nodes: HashSet<Place<2>> = all_nodes(&tree).into_iter().collect();
             let (full, _) = tree_for(TreeLimits::NONE);
-            let expected: HashSet<Place> = all_nodes(&full)
+            let expected: HashSet<Place<2>> = all_nodes(&full)
                 .into_iter()
                 .filter(|p| limits.admits(p))
                 .collect();
@@ -252,7 +288,7 @@ mod tests {
     #[test]
     fn postset_children_come_first() {
         let (tree, _) = tree_for(TreeLimits::NONE);
-        for root in tree.roots() {
+        for root in tree.roots::<2>() {
             let ch = tree.children(&root, NodeStatus::default());
             let first_preset = ch
                 .iter()

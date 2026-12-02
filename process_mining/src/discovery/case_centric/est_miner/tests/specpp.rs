@@ -10,7 +10,7 @@ use crate::discovery::case_centric::est_miner::{
     proposal::tree::NodeStatus,
 };
 
-fn place(log: &SequenceLog, i: &[&str], o: &[&str]) -> Place {
+fn place(log: &SequenceLog<2>, i: &[&str], o: &[&str]) -> Place<2> {
     let idx = |n: &&str| {
         let n = match *n {
             "▶" => START_ACTIVITY,
@@ -23,8 +23,14 @@ fn place(log: &SequenceLog, i: &[&str], o: &[&str]) -> Place {
 }
 
 /// All candidates of the unpruned tree, breadth-first
-fn bfs_candidates(log: &SequenceLog) -> Vec<Place> {
-    let tree = CandidateTree::new(avg_foi_ranks(log), log.start(), log.end(), TreeLimits::NONE);
+fn bfs_candidates(log: &SequenceLog<2>) -> Vec<Place<2>> {
+    let tree = CandidateTree::new(
+        avg_foi_ranks(log),
+        log.start(),
+        log.end(),
+        TreeLimits::NONE,
+        None,
+    );
     let mut out = Vec::new();
     let mut frontier = tree.roots();
     while !frontier.is_empty() {

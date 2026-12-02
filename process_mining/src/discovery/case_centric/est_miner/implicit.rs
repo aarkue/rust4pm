@@ -32,21 +32,21 @@ use std::collections::{HashMap, HashSet};
 use super::{act_set::ActSet, evaluation::evaluate_place, log::EstLog, place::Place};
 
 /// Net effect of a place: activities only producing into it, activities only consuming from it
-fn net_effect(p: &Place) -> (ActSet, ActSet) {
+fn net_effect<const W: usize>(p: &Place<W>) -> (ActSet<W>, ActSet<W>) {
     (p.input.difference(p.output), p.output.difference(p.input))
 }
 
 /// The places of a model, indexed by their net effect
 #[derive(Debug, Clone, Default)]
-pub(crate) struct PlaceIndex {
-    places: Vec<Place>,
-    present: HashSet<Place>,
-    by_effect: HashMap<(ActSet, ActSet), Vec<Place>>,
+pub(crate) struct PlaceIndex<const W: usize> {
+    places: Vec<Place<W>>,
+    present: HashSet<Place<W>>,
+    by_effect: HashMap<(ActSet<W>, ActSet<W>), Vec<Place<W>>>,
 }
 
-impl PlaceIndex {
+impl<const W: usize> PlaceIndex<W> {
     /// Index `places`
-    pub(crate) fn new(places: impl IntoIterator<Item = Place>) -> Self {
+    pub(crate) fn new(places: impl IntoIterator<Item = Place<W>>) -> Self {
         let mut idx = PlaceIndex::default();
         for p in places {
             idx.insert(p);
@@ -55,7 +55,7 @@ impl PlaceIndex {
     }
 
     /// Add a place
-    pub(crate) fn insert(&mut self, p: Place) {
+    pub(crate) fn insert(&mut self, p: Place<W>) {
         if self.present.insert(p) {
             self.places.push(p);
             self.by_effect.entry(net_effect(&p)).or_default().push(p);
@@ -63,7 +63,7 @@ impl PlaceIndex {
     }
 
     /// Remove a place
-    pub(crate) fn remove(&mut self, p: &Place) {
+    pub(crate) fn remove(&mut self, p: &Place<W>) {
         if self.present.remove(p) {
             self.places.retain(|q| q != p);
             if let Some(v) = self.by_effect.get_mut(&net_effect(p)) {
@@ -73,29 +73,29 @@ impl PlaceIndex {
     }
 
     /// Whether `p` is in the model
-    pub(crate) fn contains(&self, p: &Place) -> bool {
+    pub(crate) fn contains(&self, p: &Place<W>) -> bool {
         self.present.contains(p)
     }
 
     /// The places, in insertion order
-    pub(crate) fn places(&self) -> &[Place] {
+    pub(crate) fn places(&self) -> &[Place<W>] {
         &self.places
     }
 
-    fn with_effect(&self, effect: &(ActSet, ActSet)) -> &[Place] {
+    fn with_effect(&self, effect: &(ActSet<W>, ActSet<W>)) -> &[Place<W>] {
         self.by_effect.get(effect).map_or(&[], |v| v.as_slice())
     }
 }
 
 /// Decides implicitness, caching replays of the difference places
-pub(crate) struct ImplicitnessChecker<'a> {
-    log: &'a dyn EstLog,
+pub(crate) struct ImplicitnessChecker<'a, const W: usize> {
+    log: &'a dyn EstLog<W>,
     /// Whether every perfectly fitting candidate within the limits ends up in the model
     complete: bool,
-    cache: HashMap<Place, bool>,
+    cache: HashMap<Place<W>, bool>,
 }
 
-impl std::fmt::Debug for ImplicitnessChecker<'_> {
+impl<const W: usize> std::fmt::Debug for ImplicitnessChecker<'_, W> {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("ImplicitnessChecker")
             .field("complete", &self.complete)
@@ -104,9 +104,9 @@ impl std::fmt::Debug for ImplicitnessChecker<'_> {
     }
 }
 
-impl<'a> ImplicitnessChecker<'a> {
+impl<'a, const W: usize> ImplicitnessChecker<'a, W> {
     /// A checker for `log`; `complete` as described in the [module documentation](self)
-    pub(crate) fn new(log: &'a dyn EstLog, complete: bool) -> Self {
+    pub(crate) fn new(log: &'a dyn EstLog<W>, complete: bool) -> Self {
         ImplicitnessChecker {
             log,
             complete,
@@ -114,7 +114,7 @@ impl<'a> ImplicitnessChecker<'a> {
         }
     }
 
-    fn perfectly_fitting(&mut self, p: &Place) -> bool {
+    fn perfectly_fitting(&mut self, p: &Place<W>) -> bool {
         let log = self.log;
         *self
             .cache
@@ -123,7 +123,12 @@ impl<'a> ImplicitnessChecker<'a> {
     }
 
     /// Whether `p1` is implicit because of `p2` and some third place of `model`
-    pub(crate) fn implied_by(&mut self, p1: &Place, p2: &Place, model: &PlaceIndex) -> bool {
+    pub(crate) fn implied_by(
+        &mut self,
+        p1: &Place<W>,
+        p2: &Place<W>,
+        model: &PlaceIndex<W>,
+    ) -> bool {
         if p1 == p2 {
             return false;
         }
@@ -160,7 +165,7 @@ impl<'a> ImplicitnessChecker<'a> {
     }
 
     /// Whether `p1` is implicit with respect to the places of `model` (which may contain `p1`)
-    pub(crate) fn is_implicit(&mut self, p1: &Place, model: &PlaceIndex) -> bool {
+    pub(crate) fn is_implicit(&mut self, p1: &Place<W>, model: &PlaceIndex<W>) -> bool {
         model
             .places()
             .iter()
@@ -176,7 +181,7 @@ mod tests {
         evaluation::fitness::seq_log,
     };
 
-    fn set(names: &[String], n: &[&str]) -> ActSet {
+    fn set(names: &[String], n: &[&str]) -> ActSet<2> {
         n.iter()
             .map(|x| names.iter().position(|a| a == x).unwrap() as Act)
             .collect()

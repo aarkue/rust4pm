@@ -30,7 +30,7 @@ type StateSet = VariantSet;
 
 /// Prefix automaton of a log, restricted to proper prefixes
 #[derive(Debug, Clone)]
-pub(crate) struct PrefixAutomaton {
+pub(crate) struct PrefixAutomaton<const W: usize> {
     /// Parent state (`usize::MAX` for the root)
     parent: Vec<usize>,
     /// Activity leading from the parent to the state
@@ -38,12 +38,12 @@ pub(crate) struct PrefixAutomaton {
     /// Number of traces passing through the state (and continuing)
     weight: Vec<u64>,
     /// Activities following the state in the log
-    reflected: Vec<ActSet>,
+    reflected: Vec<ActSet<W>>,
 }
 
-impl PrefixAutomaton {
+impl<const W: usize> PrefixAutomaton<W> {
     /// The prefix automaton of `sequences` with `weights`
-    pub(crate) fn new(sequences: &[Vec<Act>], weights: &[u64]) -> Self {
+    pub(crate) fn new(sequences: &[&[Act]], weights: &[u64]) -> Self {
         let mut pa = PrefixAutomaton {
             parent: vec![usize::MAX],
             via: vec![0],
@@ -78,10 +78,17 @@ impl PrefixAutomaton {
 
     /// States in which `place` holds no token (its token count is below one)
     ///
-    /// Parents are created before their children, so one pass in index order suffices.
-    pub(crate) fn deficient_states(&self, place: &Place) -> StateSet {
-        let mut tokens = vec![0i32; self.len()];
-        let mut out = StateSet::new(self.len());
+    /// Parents are created before their children, so one pass in index order suffices. `tokens`
+    /// is scratch space; `out` is overwritten.
+    pub(crate) fn deficient_states_into(
+        &self,
+        place: &Place<W>,
+        tokens: &mut Vec<i32>,
+        out: &mut StateSet,
+    ) {
+        tokens.clear();
+        tokens.resize(self.len(), 0);
+        out.reset(self.len());
         out.insert(0);
         for s in 1..self.len() {
             let a = self.via[s];
@@ -97,14 +104,20 @@ impl PrefixAutomaton {
                 out.insert(s);
             }
         }
+    }
+
+    /// States in which `place` holds no token
+    pub(crate) fn deficient_states(&self, place: &Place<W>) -> StateSet {
+        let mut out = StateSet::new(self.len());
+        self.deficient_states_into(place, &mut Vec::new(), &mut out);
         out
     }
 }
 
 /// The ETC-based composer
 #[derive(Debug)]
-pub(crate) struct EtcComposer {
-    pa: PrefixAutomaton,
+pub(crate) struct EtcComposer<const W: usize> {
+    pa: PrefixAutomaton<W>,
     start: Act,
     n_acts: usize,
     /// `blocked[a * |S| + s]`: number of selected input places of `a` without a token in `s`
@@ -115,22 +128,30 @@ pub(crate) struct EtcComposer {
     sum_escaping: u64,
     rho: f64,
     /// Deficient states of the selected places
-    deficient: HashMap<Place, StateSet>,
+    deficient: HashMap<Place<W>, StateSet>,
     /// Deficient states of the last deliberated place
-    last: Option<(Place, StateSet)>,
+    last: Option<(Place<W>, StateSet)>,
+    /// Scratch space for token counts per state
+    tokens: Vec<i32>,
+    /// Scratch space for the deficient states of a proposed place
+    scratch: StateSet,
     /// Places this composer revoked and already accounted for
-    pending_revoked: Vec<Place>,
+    pending_revoked: Vec<Place<W>>,
 }
 
-impl EtcComposer {
+impl<const W: usize> EtcComposer<W> {
     /// A composer for the sequential `log` stopping at precision `rho`
     ///
     /// Panics if the log is not sequential.
-    pub(crate) fn new(log: &dyn EstLog, rho: f64) -> Self {
-        let sequences = log
-            .sequences()
-            .expect("ETC-based composition requires a sequential log");
-        let pa = PrefixAutomaton::new(sequences, log.weights());
+    pub(crate) fn new(log: &dyn EstLog<W>, rho: f64) -> Self {
+        assert!(
+            log.is_sequential(),
+            "ETC-based composition requires a sequential log"
+        );
+        let sequences: Vec<&[Act]> = (0..log.num_variants())
+            .map(|v| log.sequence(v).unwrap())
+            .collect();
+        let pa = PrefixAutomaton::new(&sequences, log.weights());
         let n_acts = log.num_activities();
         let start = log.start();
         let mut allowed = vec![0u64; n_acts];
@@ -165,6 +186,8 @@ impl EtcComposer {
             deficient: HashMap::new(),
             last: None,
             pending_revoked: Vec::new(),
+            tokens: Vec::new(),
+            scratch: StateSet::new(0),
         }
     }
 
@@ -181,14 +204,14 @@ impl EtcComposer {
         a as usize * self.pa.len() + s
     }
 
-    fn deficient_of(&mut self, place: &Place) -> StateSet {
+    fn deficient_of(&mut self, place: &Place<W>) -> StateSet {
         match self.last.take() {
             Some((p, d)) if p == *place => d,
             _ => self.pa.deficient_states(place),
         }
     }
 
-    fn add_counts(&mut self, place: &Place, d: &StateSet) {
+    fn add_counts(&mut self, place: &Place<W>, d: &StateSet) {
         for o in place.output.iter() {
             debug_assert!(o != self.start);
             for s in d.iter() {
@@ -207,7 +230,7 @@ impl EtcComposer {
         }
     }
 
-    fn remove_counts(&mut self, place: &Place, d: &StateSet) {
+    fn remove_counts(&mut self, place: &Place<W>, d: &StateSet) {
         for o in place.output.iter() {
             for s in d.iter() {
                 let i = self.idx(o, s);
@@ -227,7 +250,7 @@ impl EtcComposer {
 
     /// Whether removing a selected place with output `place.output` and deficient states `d`
     /// would leave all counts unchanged
-    fn removal_changes_nothing(&self, place: &Place, d: &StateSet) -> bool {
+    fn removal_changes_nothing(&self, place: &Place<W>, d: &StateSet) -> bool {
         place
             .output
             .iter()
@@ -241,20 +264,24 @@ impl EtcComposer {
     }
 }
 
-impl Composer for EtcComposer {
+impl<const W: usize> Composer<W> for EtcComposer<W> {
     fn deliberate(
         &mut self,
-        cand: &Candidate,
-        _places: &PlaceSet,
+        cand: &Candidate<W>,
+        _places: &PlaceSet<W>,
         _ctx: &ComposeContext,
     ) -> Decision {
-        let d = self.pa.deficient_states(&cand.place);
+        self.pa
+            .deficient_states_into(&cand.place, &mut self.tokens, &mut self.scratch);
+        let d = &self.scratch;
         // Def. 11: add iff some escaping occurrence of an output activity disappears
         let reduces = cand.place.output.iter().any(|o| {
             d.iter()
                 .any(|s| self.blocked[self.idx(o, s)] == 0 && !self.pa.reflected[s].contains(o))
         });
         if reduces {
+            // Keep the states for `accepted`; the scratch space is replaced
+            let d = std::mem::replace(&mut self.scratch, StateSet::new(0));
             self.last = Some((cand.place, d));
             Decision::Accept
         } else {
@@ -262,7 +289,12 @@ impl Composer for EtcComposer {
         }
     }
 
-    fn accepted(&mut self, id: PlaceId, places: &PlaceSet, _ctx: &ComposeContext) -> Vec<PlaceId> {
+    fn accepted(
+        &mut self,
+        id: PlaceId,
+        places: &PlaceSet<W>,
+        _ctx: &ComposeContext,
+    ) -> Vec<PlaceId> {
         let place = places.get(id).unwrap().place;
         let d = self.deficient_of(&place);
         self.add_counts(&place, &d);
@@ -285,7 +317,7 @@ impl Composer for EtcComposer {
         revoke
     }
 
-    fn removed(&mut self, cand: &Candidate, _places: &PlaceSet) {
+    fn removed(&mut self, cand: &Candidate<W>, _places: &PlaceSet<W>) {
         if let Some(i) = self.pending_revoked.iter().position(|p| *p == cand.place) {
             self.pending_revoked.swap_remove(i);
             return;
@@ -314,7 +346,7 @@ mod tests {
         log::SequenceLog,
     };
 
-    fn place(log: &SequenceLog, i: &[&str], o: &[&str]) -> Place {
+    fn place(log: &SequenceLog<2>, i: &[&str], o: &[&str]) -> Place<2> {
         let idx = |n: &&str| {
             let n = match *n {
                 "▶" => "__START",
@@ -336,7 +368,7 @@ mod tests {
 
         let mut comp = Composition::new(vec![Box::new(etc)]);
         let ctx = ComposeContext { depth: 2 };
-        let propose = |comp: &mut Composition<'_>, i: &[&str], o: &[&str]| {
+        let propose = |comp: &mut Composition<'_, 2>, i: &[&str], o: &[&str]| {
             let p = place(&log, i, o);
             let eval = evaluate_place(&log, &p, 1.0);
             assert!(eval.fitting, "{}", p.display(log.activities()));

@@ -29,6 +29,8 @@ pub struct EstStats {
     pub candidates_inherited_overfed: u64,
     /// Fitting candidate places
     pub fitting_places: u64,
+    /// Subtrees of the candidate tree skipped because their root was not λ-interesting
+    pub interest_pruned_subtrees: u64,
     /// Fitting places proposed to the composers
     pub proposed_places: u64,
     /// Places the composers accepted
@@ -41,6 +43,8 @@ pub struct EstStats {
     pub revoked_places: u64,
     /// Places removed in post-processing
     pub postprocessing_removed_places: u64,
+    /// Activities removed before mining by `max_activities`
+    pub filtered_activities: Vec<String>,
     /// Activities removed in post-processing because no replayable trace contains them
     pub removed_activities: Vec<String>,
     /// Places in the returned net, besides the source and sink places

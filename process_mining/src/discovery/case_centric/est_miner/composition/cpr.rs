@@ -17,48 +17,61 @@ use super::{
 
 /// Rejects implicit places and revokes places made implicit
 #[derive(Debug)]
-pub(crate) struct ConcurrentIpr<'a> {
-    checker: ImplicitnessChecker<'a>,
+pub(crate) struct ConcurrentIpr<'a, const W: usize> {
+    checker: ImplicitnessChecker<'a, W>,
+    /// The selected places, kept in sync through `accepted` and `removed`
+    model: PlaceIndex<W>,
 }
 
-impl<'a> ConcurrentIpr<'a> {
+impl<'a, const W: usize> ConcurrentIpr<'a, W> {
     /// A composer for `log`; `complete` as in [`ImplicitnessChecker::new`]
-    pub(crate) fn new(log: &'a dyn EstLog, complete: bool) -> Self {
+    pub(crate) fn new(log: &'a dyn EstLog<W>, complete: bool) -> Self {
         ConcurrentIpr {
             checker: ImplicitnessChecker::new(log, complete),
+            model: PlaceIndex::default(),
         }
     }
 }
 
-fn index(places: &PlaceSet) -> PlaceIndex {
-    PlaceIndex::new(places.iter().map(|(_, c)| c.place))
-}
-
-impl Composer for ConcurrentIpr<'_> {
+impl<const W: usize> Composer<W> for ConcurrentIpr<'_, W> {
     fn deliberate(
         &mut self,
-        cand: &Candidate,
-        places: &PlaceSet,
+        cand: &Candidate<W>,
+        _places: &PlaceSet<W>,
         _ctx: &ComposeContext,
     ) -> Decision {
-        if self.checker.is_implicit(&cand.place, &index(places)) {
+        if self.checker.is_implicit(&cand.place, &self.model) {
             Decision::Reject
         } else {
             Decision::Accept
         }
     }
 
-    fn accepted(&mut self, id: PlaceId, places: &PlaceSet, _ctx: &ComposeContext) -> Vec<PlaceId> {
+    fn accepted(
+        &mut self,
+        id: PlaceId,
+        places: &PlaceSet<W>,
+        _ctx: &ComposeContext,
+    ) -> Vec<PlaceId> {
         let new = places.get(id).unwrap().place;
-        let mut model = index(places);
+        self.model.insert(new);
         let mut revoke = Vec::new();
         for (qid, q) in places.iter() {
-            if qid != id && self.checker.is_implicit(&q.place, &model) {
-                model.remove(&q.place);
+            // Only places sharing an activity with the new one are rechecked: this keeps the
+            // cost per insertion linear-ish, and a missed revocation only leaves an implicit
+            // place for the final pass
+            if qid != id
+                && q.place.activities().intersects(new.activities())
+                && self.checker.is_implicit(&q.place, &self.model)
+            {
+                self.model.remove(&q.place);
                 revoke.push(qid);
             }
         }
-        debug_assert!(model.contains(&new));
         revoke
+    }
+
+    fn removed(&mut self, cand: &Candidate<W>, _places: &PlaceSet<W>) {
+        self.model.remove(&cand.place);
     }
 }

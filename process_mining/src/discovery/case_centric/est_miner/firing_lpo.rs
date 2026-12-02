@@ -17,6 +17,9 @@
 //! - a forward and a backward greedy assignment: if one succeeds, the place is not underfed; if
 //!   one fails without ever having had a choice, it is underfed,
 //! - otherwise, augmenting paths decide.
+//!
+//! LPOs with at most 64 nodes (by far the most common case) use single-word bit masks for
+//! producers, consumers and predecessor sets; larger ones use the general implementation.
 
 use super::{
     act_set::Act,
@@ -31,8 +34,10 @@ use super::{
 pub(crate) struct LpoVariant {
     /// Activity of each node
     pub(crate) labels: Vec<Act>,
-    /// Strict predecessors of each node, as bit sets
-    pub(crate) below: Vec<Vec<u64>>,
+    /// Strict predecessors of each node: row `v` is `below[v · words..(v + 1) · words]`
+    pub(crate) below: Vec<u64>,
+    /// Words per row of `below`
+    pub(crate) words: usize,
     /// Whether the order is total
     pub(crate) chain: bool,
 }
@@ -41,7 +46,13 @@ impl LpoVariant {
     /// Whether node `u` is strictly before node `v`
     #[inline]
     pub(crate) fn is_below(&self, u: usize, v: usize) -> bool {
-        self.below[v][u / 64] & (1 << (u % 64)) != 0
+        self.below[v * self.words + u / 64] & (1 << (u % 64)) != 0
+    }
+
+    /// Strict predecessors of `v`, for LPOs with at most 64 nodes
+    #[inline]
+    fn below_mask(&self, v: usize) -> u64 {
+        self.below[v]
     }
 }
 
@@ -51,8 +62,76 @@ enum Outcome {
     Undecided,
 }
 
-/// Greedy assignment of consumers (in the given order) to unused producers before them,
-/// choosing by `pick` among the candidates
+/// Bit-mask greedy assignment of consumers to unused earlier producers, forward (each consumer
+/// in topological order takes the latest candidate) or backward (in reverse order, the
+/// earliest)
+fn greedy_mask(lpo: &LpoVariant, producers: u64, consumers: u64, forward: bool) -> Outcome {
+    let mut used = 0u64;
+    let mut had_choice = false;
+    let mut rest = consumers;
+    while rest != 0 {
+        let w = if forward {
+            rest.trailing_zeros()
+        } else {
+            63 - rest.leading_zeros()
+        } as usize;
+        rest &= !(1 << w);
+        let candidates = producers & !used & lpo.below_mask(w);
+        if candidates == 0 {
+            return if had_choice {
+                Outcome::Undecided
+            } else {
+                Outcome::Underfed(true)
+            };
+        }
+        had_choice |= candidates.count_ones() > 1;
+        let p = if forward {
+            63 - candidates.leading_zeros()
+        } else {
+            candidates.trailing_zeros()
+        };
+        used |= 1 << p;
+    }
+    Outcome::Underfed(false)
+}
+
+/// Bit-mask augmenting paths: whether every consumer gets its own earlier producer
+fn matching_mask(lpo: &LpoVariant, producers: u64, consumers: u64) -> bool {
+    fn augment(
+        lpo: &LpoVariant,
+        producers: u64,
+        c: usize,
+        seen: &mut u64,
+        owner: &mut [u8; 64],
+    ) -> bool {
+        let mut candidates = producers & lpo.below_mask(c) & !*seen;
+        while candidates != 0 {
+            let p = candidates.trailing_zeros() as usize;
+            candidates &= candidates - 1;
+            *seen |= 1 << p;
+            let free =
+                owner[p] == u8::MAX || augment(lpo, producers, owner[p] as usize, seen, owner);
+            if free {
+                owner[p] = c as u8;
+                return true;
+            }
+        }
+        false
+    }
+    let mut owner = [u8::MAX; 64];
+    let mut rest = consumers;
+    while rest != 0 {
+        let c = rest.trailing_zeros() as usize;
+        rest &= rest - 1;
+        let mut seen = 0u64;
+        if !augment(lpo, producers, c, &mut seen, &mut owner) {
+            return false;
+        }
+    }
+    true
+}
+
+/// Greedy assignment of consumers (in the given order) to unused producers before them
 fn greedy(
     lpo: &LpoVariant,
     producers: &[usize],
@@ -62,16 +141,18 @@ fn greedy(
     let mut used = vec![false; producers.len()];
     let mut had_choice = false;
     for w in consumers {
-        let mut candidates = producers
-            .iter()
-            .enumerate()
-            .filter(|(i, &p)| !used[*i] && lpo.is_below(p, w))
-            .map(|(i, _)| i);
-        let chosen = if pick_latest {
-            candidates.next_back()
-        } else {
-            candidates.next()
-        };
+        // One pass: count the candidates and remember the first and last
+        let mut count = 0;
+        let mut first = None;
+        let mut last = None;
+        for (i, &p) in producers.iter().enumerate() {
+            if !used[i] && lpo.is_below(p, w) {
+                count += 1;
+                first.get_or_insert(i);
+                last = Some(i);
+            }
+        }
+        let chosen = if pick_latest { last } else { first };
         match chosen {
             None => {
                 return if had_choice {
@@ -81,11 +162,6 @@ fn greedy(
                 }
             }
             Some(i) => {
-                let count = producers
-                    .iter()
-                    .enumerate()
-                    .filter(|(j, &p)| !used[*j] && lpo.is_below(p, w))
-                    .count();
                 had_choice |= count > 1;
                 used[i] = true;
             }
@@ -126,8 +202,9 @@ pub(crate) fn consumers_can_be_matched(
         }
         false
     }
+    let mut seen = vec![false; producers.len()];
     for c in 0..consumers.len() {
-        let mut seen = vec![false; producers.len()];
+        seen.iter_mut().for_each(|s| *s = false);
         if !augment(
             lpo,
             producers,
@@ -143,10 +220,49 @@ pub(crate) fn consumers_can_be_matched(
 }
 
 /// Replay `lpo` on `place`
-pub(crate) fn fire_place(lpo: &LpoVariant, place: &Place) -> VariantReplay {
+pub(crate) fn fire_place<const W: usize>(lpo: &LpoVariant, place: &Place<W>) -> VariantReplay {
     if lpo.chain {
         return replay_sequence(&lpo.labels, place);
     }
+    if lpo.words == 1 {
+        fire_place_mask(lpo, place)
+    } else {
+        fire_place_general(lpo, place)
+    }
+}
+
+/// [`fire_place`] for LPOs with at most 64 nodes
+fn fire_place_mask<const W: usize>(lpo: &LpoVariant, place: &Place<W>) -> VariantReplay {
+    let mut producers = 0u64;
+    let mut consumers = 0u64;
+    for (v, &a) in lpo.labels.iter().enumerate() {
+        if place.input.contains(a) {
+            producers |= 1 << v;
+        }
+        if place.output.contains(a) {
+            consumers |= 1 << v;
+        }
+    }
+    let (np, nc) = (producers.count_ones(), consumers.count_ones());
+    let overfed = np > nc;
+    if nc > np {
+        return VariantReplay {
+            underfed: true,
+            overfed,
+        };
+    }
+    let underfed = match greedy_mask(lpo, producers, consumers, true) {
+        Outcome::Underfed(u) => u,
+        Outcome::Undecided => match greedy_mask(lpo, producers, consumers, false) {
+            Outcome::Underfed(u) => u,
+            Outcome::Undecided => !matching_mask(lpo, producers, consumers),
+        },
+    };
+    VariantReplay { underfed, overfed }
+}
+
+/// [`fire_place`] for LPOs of any size
+fn fire_place_general<const W: usize>(lpo: &LpoVariant, place: &Place<W>) -> VariantReplay {
     let producers: Vec<usize> = (0..lpo.labels.len())
         .filter(|&v| place.input.contains(lpo.labels[v]))
         .collect();
@@ -230,7 +346,7 @@ mod tests {
         // start = n_labels, end = n_labels + 1
         variant_from_lpo(
             &Lpo::new(labels, &rel).unwrap(),
-            |l| l as Act,
+            |l| Some(l as Act),
             n_labels as Act,
             n_labels as Act + 1,
         )
@@ -241,7 +357,7 @@ mod tests {
         let mut rng = Rng(0xDEAD_BEEF);
         for _ in 0..3000 {
             let lpo = random_lpo(&mut rng, 3);
-            let set = |rng: &mut Rng| -> ActSet {
+            let set = |rng: &mut Rng| -> ActSet<2> {
                 (0..1 + rng.below(3)).map(|_| rng.below(5) as Act).collect()
             };
             let place = Place::new(set(&mut rng).without(4), set(&mut rng).without(3));
@@ -249,6 +365,9 @@ mod tests {
                 continue;
             }
             let r = fire_place(&lpo, &place);
+            // Both implementations agree (the chain shortcut aside)
+            assert_eq!(fire_place_general(&lpo, &place), r);
+            assert_eq!(fire_place_mask(&lpo, &place), r);
             let producers: Vec<usize> = (0..lpo.labels.len())
                 .filter(|&v| place.input.contains(lpo.labels[v]))
                 .collect();
@@ -274,12 +393,12 @@ mod tests {
         // ▶ -> a, then b and c concurrently: (a|b,c) is underfed, (▶,a|b,c) is not
         let lpo = variant_from_lpo(
             &Lpo::new(vec![0, 1, 2], &[(0, 1), (0, 2)]).unwrap(),
-            |l| l as Act,
+            |l| Some(l as Act),
             3,
             4,
         );
         let p = |i: &[Act], o: &[Act]| {
-            Place::new(i.iter().copied().collect(), o.iter().copied().collect())
+            Place::<2>::new(i.iter().copied().collect(), o.iter().copied().collect())
         };
         assert!(fire_place(&lpo, &p(&[0], &[1, 2])).underfed);
         let r = fire_place(&lpo, &p(&[3, 0], &[1, 2]));
@@ -308,9 +427,9 @@ mod tests {
             (7, 8),
             (2, 8),
         ];
-        let lpo = variant_from_lpo(&Lpo::new(labels, &rel).unwrap(), |l| l as Act, 8, 9);
+        let lpo = variant_from_lpo(&Lpo::new(labels, &rel).unwrap(), |l| Some(l as Act), 8, 9);
         // p4 = (Analyze Defect, Restart Repair | Repair (Complex), Repair (Simple))
-        let p4 = Place::new([1, 5].into_iter().collect(), [3, 6].into_iter().collect());
+        let p4 = Place::<2>::new([1, 5].into_iter().collect(), [3, 6].into_iter().collect());
         assert!(fire_place(&lpo, &p4).fitting());
     }
 }

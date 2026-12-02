@@ -6,16 +6,16 @@ use super::act_set::ActSet;
 ///
 /// Places are unmarked and unweighted, so they are fully determined by these two sets.
 #[derive(Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord, Debug)]
-pub(crate) struct Place {
+pub(crate) struct Place<const W: usize> {
     /// Ingoing activities `•p`
-    pub(crate) input: ActSet,
+    pub(crate) input: ActSet<W>,
     /// Outgoing activities `p•`
-    pub(crate) output: ActSet,
+    pub(crate) output: ActSet<W>,
 }
 
-impl Place {
+impl<const W: usize> Place<W> {
     /// The place `(input|output)`
-    pub(crate) fn new(input: ActSet, output: ActSet) -> Self {
+    pub(crate) fn new(input: ActSet<W>, output: ActSet<W>) -> Self {
         Place { input, output }
     }
 
@@ -25,7 +25,7 @@ impl Place {
     }
 
     /// All activities connected to the place, `I ∪ O`
-    pub(crate) fn activities(&self) -> ActSet {
+    pub(crate) fn activities(&self) -> ActSet<W> {
         self.input.union(self.output)
     }
 
@@ -36,7 +36,7 @@ impl Place {
 
     /// The activity names of both sides, each sorted by name
     pub(crate) fn names(&self, names: &[String]) -> (Vec<String>, Vec<String>) {
-        let side = |s: ActSet| {
+        let side = |s: ActSet<W>| {
             let mut v: Vec<String> = s.iter().map(|a| names[a as usize].clone()).collect();
             v.sort();
             v

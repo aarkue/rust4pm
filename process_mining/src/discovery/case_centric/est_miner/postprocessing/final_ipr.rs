@@ -12,8 +12,8 @@ use super::{
 #[derive(Debug, Clone, Copy, Default)]
 pub(crate) struct FinalIpr;
 
-impl PostProcessor for FinalIpr {
-    fn apply(&self, model: Model, ctx: &PostContext<'_>) -> Model {
+impl<const W: usize> PostProcessor<W> for FinalIpr {
+    fn apply(&self, model: Model<W>, ctx: &PostContext<'_, W>) -> Model<W> {
         let mut checker = ImplicitnessChecker::new(ctx.log, ctx.complete);
         let mut order: Vec<usize> = (0..model.places.len()).collect();
         order.sort_by_key(|&i| (std::cmp::Reverse(model.places[i].depth()), model.places[i]));

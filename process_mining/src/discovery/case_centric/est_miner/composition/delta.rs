@@ -20,7 +20,7 @@ pub(crate) fn sigmoid_modifier(steepness: f64, place_size: usize, depth: usize) 
 
 /// The delta place selection composer
 #[derive(Debug)]
-pub(crate) struct DeltaComposer<'a> {
+pub(crate) struct DeltaComposer<'a, const W: usize> {
     weights: &'a [u64],
     total: u64,
     tau: f64,
@@ -29,12 +29,12 @@ pub(crate) struct DeltaComposer<'a> {
     blocked: Vec<u32>,
     /// Number of traces all selected places can replay, `|fitting(P)|`
     fitting_total: u64,
-    queue: Vec<Candidate>,
+    queue: Vec<Candidate<W>>,
 }
 
-impl<'a> DeltaComposer<'a> {
+impl<'a, const W: usize> DeltaComposer<'a, W> {
     /// A composer for `log`, threshold `tau` and `config`
-    pub(crate) fn new(log: &'a dyn EstLog, tau: f64, config: SigmoidDelta) -> Self {
+    pub(crate) fn new(log: &'a dyn EstLog<W>, tau: f64, config: SigmoidDelta) -> Self {
         DeltaComposer {
             weights: log.weights(),
             total: log.total_weight(),
@@ -56,71 +56,65 @@ impl<'a> DeltaComposer<'a> {
         });
     }
 
-    fn adapt(&self, place: &Place, depth: usize) -> f64 {
+    fn adapt(&self, place: &Place<W>, depth: usize) -> f64 {
         self.config.delta * sigmoid_modifier(self.config.steepness, place.depth(), depth)
     }
 }
 
-impl Composer for DeltaComposer<'_> {
+impl<const W: usize> Composer<W> for DeltaComposer<'_, W> {
     fn deliberate(
         &mut self,
-        cand: &Candidate,
-        _places: &PlaceSet,
+        cand: &Candidate<W>,
+        _places: &PlaceSet<W>,
         ctx: &ComposeContext,
     ) -> Decision {
-        let fit = cand
+        // Traces both P and the candidate can replay: those P can replay, minus those among
+        // them the candidate cannot replay
+        let lost: u64 = cand
             .eval
-            .fitting_variants
-            .as_ref()
-            .expect("fitting places carry their fitting variants");
-        let both: u64 = fit
+            .unfitting_variants
             .iter()
-            .filter(|&v| self.blocked[v] == 0)
-            .map(|v| self.weights[v])
+            .filter(|&&v| self.blocked[v as usize] == 0)
+            .map(|&v| self.weights[v as usize])
             .sum();
+        let both = self.fitting_total - lost;
         if !frac_ge(both, self.total, self.tau) {
             return Decision::Reject;
         }
-        let loss = self.fitting_total - both;
-        if loss as f64 <= self.adapt(&cand.place, ctx.depth) * self.total as f64 + 1e-9 {
+        if lost as f64 <= self.adapt(&cand.place, ctx.depth) * self.total as f64 + 1e-9 {
             Decision::Accept
         } else {
             Decision::Defer
         }
     }
 
-    fn accepted(&mut self, id: PlaceId, places: &PlaceSet, _ctx: &ComposeContext) -> Vec<PlaceId> {
-        let fit = places
-            .get(id)
-            .unwrap()
-            .eval
-            .fitting_variants
-            .as_ref()
-            .unwrap();
-        for v in 0..self.blocked.len() {
-            if !fit.contains(v) {
-                if self.blocked[v] == 0 {
-                    self.fitting_total -= self.weights[v];
-                }
-                self.blocked[v] += 1;
+    fn accepted(
+        &mut self,
+        id: PlaceId,
+        places: &PlaceSet<W>,
+        _ctx: &ComposeContext,
+    ) -> Vec<PlaceId> {
+        for &v in &places.get(id).unwrap().eval.unfitting_variants {
+            let v = v as usize;
+            if self.blocked[v] == 0 {
+                self.fitting_total -= self.weights[v];
             }
+            self.blocked[v] += 1;
         }
         Vec::new()
     }
 
-    fn removed(&mut self, cand: &Candidate, _places: &PlaceSet) {
-        let fit = cand.eval.fitting_variants.as_ref().unwrap();
-        for v in 0..self.blocked.len() {
-            if !fit.contains(v) {
-                self.blocked[v] -= 1;
-                if self.blocked[v] == 0 {
-                    self.fitting_total += self.weights[v];
-                }
+    fn removed(&mut self, cand: &Candidate<W>, _places: &PlaceSet<W>) {
+        for &v in &cand.eval.unfitting_variants {
+            let v = v as usize;
+            self.blocked[v] -= 1;
+            if self.blocked[v] == 0 {
+                self.fitting_total += self.weights[v];
             }
         }
     }
 
-    fn defer(&mut self, cand: Candidate) {
+    fn defer(&mut self, cand: Candidate<W>) {
         self.queue.push(cand);
         if let Some(limit) = self.config.queue_limit {
             if self.queue.len() > limit {
@@ -130,7 +124,7 @@ impl Composer for DeltaComposer<'_> {
         }
     }
 
-    fn take_deferred(&mut self) -> Vec<Candidate> {
+    fn take_deferred(&mut self) -> Vec<Candidate<W>> {
         self.sort_queue();
         std::mem::take(&mut self.queue)
     }

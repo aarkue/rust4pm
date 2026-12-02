@@ -1,114 +1,142 @@
-//! Small activity sets as a 128-bit mask
+//! Activity sets as fixed-width bit masks
 //!
 //! The eST-Miner replays every candidate place on every trace variant, so set membership is on
-//! the hottest path. A single `u128` covers up to [`MAX_ACTIVITIES`] activities, including the
-//! artificial start and end activities.
+//! the hottest path. An [`ActSet<W>`] stores `W` 64-bit words. The miner is compiled for a few
+//! widths and picks the smallest one that fits the log ([`width_for`]), so logs with up to 126
+//! activities use two words, as fast as a single `u128`, while logs with up to
+//! [`MAX_ACTIVITIES`]` − 2` activities are supported as well.
 
 /// Maximal number of activities (including the artificial start and end activities)
-pub(crate) const MAX_ACTIVITIES: usize = 128;
+pub(crate) const MAX_ACTIVITIES: usize = 1024;
 
 /// Index of an activity
-pub(crate) type Act = u8;
+pub(crate) type Act = u16;
 
-/// A set of activities, stored as a bit mask
-#[derive(Clone, Copy, PartialEq, Eq, Hash, Default, PartialOrd, Ord)]
-pub(crate) struct ActSet(pub(crate) u128);
+/// The number of 64-bit words of the smallest supported set width for `n` activities
+/// (including start and end), or `None` if there are too many
+pub(crate) fn width_for(n: usize) -> Option<usize> {
+    [2, 4, 8, 16].into_iter().find(|w| w * 64 >= n)
+}
 
-impl std::fmt::Debug for ActSet {
+/// A set of activities, stored as a bit mask of `W` words
+#[derive(Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
+pub(crate) struct ActSet<const W: usize>(pub(crate) [u64; W]);
+
+impl<const W: usize> Default for ActSet<W> {
+    fn default() -> Self {
+        Self::EMPTY
+    }
+}
+
+impl<const W: usize> std::fmt::Debug for ActSet<W> {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_set().entries(self.iter()).finish()
     }
 }
 
-impl ActSet {
+impl<const W: usize> ActSet<W> {
     /// The empty set
-    pub(crate) const EMPTY: ActSet = ActSet(0);
+    pub(crate) const EMPTY: Self = ActSet([0; W]);
+
+    #[inline]
+    fn zip(self, other: Self, f: impl Fn(u64, u64) -> u64) -> Self {
+        let mut out = self.0;
+        for (o, y) in out.iter_mut().zip(other.0) {
+            *o = f(*o, y);
+        }
+        ActSet(out)
+    }
 
     /// The set containing only `a`
     #[inline]
     pub(crate) fn singleton(a: Act) -> Self {
-        ActSet(1u128 << a)
+        Self::EMPTY.with(a)
     }
 
     /// Whether `a` is in the set
     #[inline]
     pub(crate) fn contains(self, a: Act) -> bool {
-        self.0 & (1u128 << a) != 0
+        self.0[a as usize / 64] & (1 << (a % 64)) != 0
     }
 
     /// The set with `a` added
     #[inline]
-    pub(crate) fn with(self, a: Act) -> Self {
-        ActSet(self.0 | (1u128 << a))
+    pub(crate) fn with(mut self, a: Act) -> Self {
+        self.0[a as usize / 64] |= 1 << (a % 64);
+        self
     }
 
     /// The set with `a` removed
     #[cfg(test)]
     #[inline]
-    pub(crate) fn without(self, a: Act) -> Self {
-        ActSet(self.0 & !(1u128 << a))
+    pub(crate) fn without(mut self, a: Act) -> Self {
+        self.0[a as usize / 64] &= !(1 << (a % 64));
+        self
     }
 
     /// Union
     #[inline]
     pub(crate) fn union(self, other: Self) -> Self {
-        ActSet(self.0 | other.0)
+        self.zip(other, |x, y| x | y)
     }
 
     /// Intersection
     #[inline]
     pub(crate) fn intersection(self, other: Self) -> Self {
-        ActSet(self.0 & other.0)
+        self.zip(other, |x, y| x & y)
     }
 
     /// Difference (`self \ other`)
     #[inline]
     pub(crate) fn difference(self, other: Self) -> Self {
-        ActSet(self.0 & !other.0)
+        self.zip(other, |x, y| x & !y)
     }
 
     /// Whether every element of `self` is in `other`
     #[inline]
     pub(crate) fn is_subset(self, other: Self) -> bool {
-        self.0 & !other.0 == 0
+        (0..W).all(|i| self.0[i] & !other.0[i] == 0)
     }
 
     /// Whether the set is empty
     #[inline]
     pub(crate) fn is_empty(self) -> bool {
-        self.0 == 0
+        self.0.iter().all(|&w| w == 0)
     }
 
     /// Whether the two sets share an element
     #[inline]
     pub(crate) fn intersects(self, other: Self) -> bool {
-        self.0 & other.0 != 0
+        (0..W).any(|i| self.0[i] & other.0[i] != 0)
     }
 
     /// Number of elements
     #[inline]
     pub(crate) fn len(self) -> usize {
-        self.0.count_ones() as usize
+        self.0.iter().map(|w| w.count_ones() as usize).sum()
     }
 
     /// Elements in ascending index order
     pub(crate) fn iter(self) -> impl Iterator<Item = Act> {
-        let mut rest = self.0;
-        std::iter::from_fn(move || {
-            if rest == 0 {
-                None
-            } else {
-                let a = rest.trailing_zeros() as Act;
-                rest &= rest - 1;
-                Some(a)
-            }
+        let words = self.0;
+        (0..W).flat_map(move |i| {
+            let mut rest = words[i];
+            std::iter::from_fn(move || {
+                if rest == 0 {
+                    None
+                } else {
+                    let b = rest.trailing_zeros() as usize;
+                    rest &= rest - 1;
+                    Some((i * 64 + b) as Act)
+                }
+            })
         })
     }
 }
 
-impl FromIterator<Act> for ActSet {
+impl<const W: usize> FromIterator<Act> for ActSet<W> {
     fn from_iter<T: IntoIterator<Item = Act>>(iter: T) -> Self {
-        iter.into_iter().fold(ActSet::EMPTY, ActSet::with)
+        iter.into_iter().fold(Self::EMPTY, Self::with)
     }
 }
 
@@ -126,6 +154,12 @@ impl VariantSet {
         }
     }
 
+    /// Make the set empty over `n` variants, reusing its memory
+    pub(crate) fn reset(&mut self, n: usize) {
+        self.words.clear();
+        self.words.resize(n.div_ceil(64), 0);
+    }
+
     /// Add variant `i`
     #[inline]
     pub(crate) fn insert(&mut self, i: usize) {
@@ -133,6 +167,7 @@ impl VariantSet {
     }
 
     /// Whether variant `i` is in the set
+    #[cfg(test)]
     #[inline]
     pub(crate) fn contains(&self, i: usize) -> bool {
         self.words[i / 64] & (1u64 << (i % 64)) != 0
@@ -161,7 +196,7 @@ mod tests {
 
     #[test]
     fn act_set_operations() {
-        let s: ActSet = [1, 5, 127].into_iter().collect();
+        let s: ActSet<2> = [1, 5, 127].into_iter().collect();
         assert!(s.contains(5) && s.contains(127) && !s.contains(0));
         assert_eq!(s.len(), 3);
         assert_eq!(s.iter().collect::<Vec<_>>(), vec![1, 5, 127]);

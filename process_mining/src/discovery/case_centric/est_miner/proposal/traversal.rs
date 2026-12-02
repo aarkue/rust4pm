@@ -62,9 +62,9 @@ fn past(deadline: Option<Instant>) -> bool {
 }
 
 /// Visit a node: evaluate it unless its status is inherited
-fn visit<L: EstLog + ?Sized>(
+fn visit<const W: usize, L: EstLog<W> + ?Sized>(
     log: &L,
-    node: &Node,
+    node: &Node<W>,
     tau: f64,
     counters: &Counters,
 ) -> (NodeStatus, Option<PlaceEvaluation>) {
@@ -106,11 +106,11 @@ fn map_ordered<T: Sync, R: Send>(
 }
 
 /// Breadth-first traversal, level by level across all trees
-pub(crate) fn run_bfs<L: EstLog + ?Sized>(
+pub(crate) fn run_bfs<const W: usize, L: EstLog<W> + ?Sized>(
     log: &L,
     tree: &CandidateTree,
     settings: &SearchSettings,
-    composition: &mut Composition<'_>,
+    composition: &mut Composition<'_, W>,
     counters: &Counters,
     ctl: &Control<'_>,
 ) -> Result<StopReason, Cancelled> {
@@ -118,23 +118,39 @@ pub(crate) fn run_bfs<L: EstLog + ?Sized>(
     let mut level = 2;
     let mut reason = StopReason::Exhausted;
     'levels: while !frontier.is_empty() {
-        let mut next: Vec<Node> = Vec::new();
+        let mut next: Vec<Node<W>> = Vec::new();
         for chunk in frontier.chunks(BFS_CHUNK) {
             ctl.check()?;
             if past(settings.deadline) {
                 reason = StopReason::TimeLimit;
                 break 'levels;
             }
+            // The deadline and cancellation are checked per candidate, since a chunk can take
+            // long on large logs. Candidates skipped this way end the search.
+            let stop = AtomicBool::new(false);
             let visited = map_ordered(chunk, settings.parallel, |n| {
-                visit(log, n, settings.tau, counters)
+                if stop.load(Ordering::Relaxed) {
+                    return None;
+                }
+                if ctl.is_cancelled() || past(settings.deadline) {
+                    stop.store(true, Ordering::Relaxed);
+                    return None;
+                }
+                Some(visit(log, n, settings.tau, counters))
             });
             let ctx = ComposeContext { depth: level };
-            for (node, (_, eval)) in chunk.iter().zip(&visited) {
-                if let Some(eval) = eval {
+            let interrupted = stop.load(Ordering::Relaxed);
+            // Keep the statuses for the children, move the evaluations into the candidates
+            let statuses: Vec<Option<NodeStatus>> = visited
+                .iter()
+                .map(|v| v.as_ref().map(|(s, _)| *s))
+                .collect();
+            for (node, v) in chunk.iter().zip(visited) {
+                if let Some((_, Some(eval))) = v {
                     composition.propose(
                         Candidate {
                             place: node.place,
-                            eval: eval.clone(),
+                            eval,
                         },
                         &ctx,
                     );
@@ -144,8 +160,15 @@ pub(crate) fn run_bfs<L: EstLog + ?Sized>(
                     }
                 }
             }
-            let pairs: Vec<(&Node, NodeStatus)> =
-                chunk.iter().zip(visited.iter().map(|(s, _)| *s)).collect();
+            if interrupted {
+                ctl.check()?;
+                reason = StopReason::TimeLimit;
+                break 'levels;
+            }
+            let pairs: Vec<(&Node<W>, NodeStatus)> = chunk
+                .iter()
+                .zip(statuses.into_iter().map(|s| s.unwrap()))
+                .collect();
             let children = map_ordered(&pairs, settings.parallel, |(n, s)| tree.children(n, *s));
             next.extend(children.into_iter().flatten());
         }
@@ -172,26 +195,27 @@ pub(crate) fn run_bfs<L: EstLog + ?Sized>(
     Ok(reason)
 }
 
-/// Depth-first traversal of the subtree rooted in `node`, returning its fitting places in
-/// pre-order
-fn dfs_subtree<L: EstLog + ?Sized>(
+/// Depth-first traversal of the subtree rooted in `node`, appending its fitting places to `out`
+/// in pre-order
+#[allow(clippy::too_many_arguments)]
+fn dfs_subtree<const W: usize, L: EstLog<W> + ?Sized>(
     log: &L,
     tree: &CandidateTree,
-    node: &Node,
+    node: &Node<W>,
     settings: &SearchSettings,
     counters: &Counters,
     stop: &AtomicBool,
     ctl: &Control<'_>,
-) -> Vec<Candidate> {
+    out: &mut Vec<Candidate<W>>,
+) {
     if stop.load(Ordering::Relaxed) {
-        return Vec::new();
+        return;
     }
     if ctl.is_cancelled() || past(settings.deadline) {
         stop.store(true, Ordering::Relaxed);
-        return Vec::new();
+        return;
     }
     let (status, eval) = visit(log, node, settings.tau, counters);
-    let mut out = Vec::new();
     if let Some(eval) = eval {
         out.push(Candidate {
             place: node.place,
@@ -200,28 +224,34 @@ fn dfs_subtree<L: EstLog + ?Sized>(
     }
     let children = tree.children(node, status);
     if settings.parallel && node.place.depth() <= PAR_SPLIT_DEPTH && children.len() > 1 {
-        let parts: Vec<Vec<Candidate>> = children
+        // Subtrees in parallel, each into its own buffer, concatenated in child order
+        let parts: Vec<Vec<Candidate<W>>> = children
             .par_iter()
-            .map(|c| dfs_subtree(log, tree, c, settings, counters, stop, ctl))
+            .map(|c| {
+                let mut part = Vec::new();
+                dfs_subtree(log, tree, c, settings, counters, stop, ctl, &mut part);
+                part
+            })
             .collect();
-        out.extend(parts.into_iter().flatten());
+        for part in parts {
+            out.extend(part);
+        }
     } else {
         for c in &children {
-            out.extend(dfs_subtree(log, tree, c, settings, counters, stop, ctl));
+            dfs_subtree(log, tree, c, settings, counters, stop, ctl, out);
         }
     }
-    out
 }
 
 /// Depth-first traversal, one tree after the other
 ///
 /// Trees are explored in parallel windows; the fitting places of a window are composed in root
 /// order, then in pre-order.
-pub(crate) fn run_dfs<L: EstLog + ?Sized>(
+pub(crate) fn run_dfs<const W: usize, L: EstLog<W> + ?Sized>(
     log: &L,
     tree: &CandidateTree,
     settings: &SearchSettings,
-    composition: &mut Composition<'_>,
+    composition: &mut Composition<'_, W>,
     counters: &Counters,
     ctl: &Control<'_>,
 ) -> Result<StopReason, Cancelled> {
@@ -239,7 +269,9 @@ pub(crate) fn run_dfs<L: EstLog + ?Sized>(
             return Ok(StopReason::TimeLimit);
         }
         let results = map_ordered(chunk, settings.parallel, |r| {
-            dfs_subtree(log, tree, r, settings, counters, &stop, ctl)
+            let mut out = Vec::new();
+            dfs_subtree(log, tree, r, settings, counters, &stop, ctl, &mut out);
+            out
         });
         ctl.check()?;
         for cand in results.into_iter().flatten() {

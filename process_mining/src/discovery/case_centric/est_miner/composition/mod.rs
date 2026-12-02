@@ -22,23 +22,23 @@ pub(crate) type PlaceId = usize;
 
 /// A fitting place with its evaluation
 #[derive(Debug, Clone)]
-pub(crate) struct Candidate {
+pub(crate) struct Candidate<const W: usize> {
     /// The place
-    pub(crate) place: Place,
-    /// Its evaluation; `fitting_variants` is set
+    pub(crate) place: Place<W>,
+    /// Its evaluation (complete, since the place is fitting)
     pub(crate) eval: PlaceEvaluation,
 }
 
 /// The intermediate result: the currently selected places
 #[derive(Debug, Default)]
-pub(crate) struct PlaceSet {
-    entries: Vec<Option<Candidate>>,
-    index: HashMap<Place, PlaceId>,
+pub(crate) struct PlaceSet<const W: usize> {
+    entries: Vec<Option<Candidate<W>>>,
+    index: HashMap<Place<W>, PlaceId>,
 }
 
-impl PlaceSet {
+impl<const W: usize> PlaceSet<W> {
     /// Add a candidate, returning its id
-    pub(crate) fn insert(&mut self, c: Candidate) -> PlaceId {
+    pub(crate) fn insert(&mut self, c: Candidate<W>) -> PlaceId {
         let id = self.entries.len();
         self.index.insert(c.place, id);
         self.entries.push(Some(c));
@@ -46,30 +46,30 @@ impl PlaceSet {
     }
 
     /// Remove a place
-    pub(crate) fn remove(&mut self, id: PlaceId) -> Option<Candidate> {
+    pub(crate) fn remove(&mut self, id: PlaceId) -> Option<Candidate<W>> {
         let c = self.entries.get_mut(id)?.take()?;
         self.index.remove(&c.place);
         Some(c)
     }
 
     /// The candidate with id `id`, if still selected
-    pub(crate) fn get(&self, id: PlaceId) -> Option<&Candidate> {
+    pub(crate) fn get(&self, id: PlaceId) -> Option<&Candidate<W>> {
         self.entries.get(id)?.as_ref()
     }
 
     /// Whether `place` is selected
-    pub(crate) fn contains(&self, place: &Place) -> bool {
+    pub(crate) fn contains(&self, place: &Place<W>) -> bool {
         self.index.contains_key(place)
     }
 
     /// The id of `place`, if selected
     #[allow(unused)]
-    pub(crate) fn id_of(&self, place: &Place) -> Option<PlaceId> {
+    pub(crate) fn id_of(&self, place: &Place<W>) -> Option<PlaceId> {
         self.index.get(place).copied()
     }
 
     /// Selected places in insertion order
-    pub(crate) fn iter(&self) -> impl Iterator<Item = (PlaceId, &Candidate)> {
+    pub(crate) fn iter(&self) -> impl Iterator<Item = (PlaceId, &Candidate<W>)> {
         self.entries
             .iter()
             .enumerate()
@@ -82,7 +82,7 @@ impl PlaceSet {
     }
 
     /// The selected places in insertion order
-    pub(crate) fn into_candidates(self) -> Vec<Candidate> {
+    pub(crate) fn into_candidates(self) -> Vec<Candidate<W>> {
         self.entries.into_iter().flatten().collect()
     }
 }
@@ -106,25 +106,29 @@ pub(crate) struct ComposeContext {
 }
 
 /// One link of the composer chain
-pub(crate) trait Composer: Send {
+pub(crate) trait Composer<const W: usize>: Send {
     /// Decide about `cand`, given the current places
-    fn deliberate(&mut self, cand: &Candidate, places: &PlaceSet, ctx: &ComposeContext)
-        -> Decision;
+    fn deliberate(
+        &mut self,
+        cand: &Candidate<W>,
+        places: &PlaceSet<W>,
+        ctx: &ComposeContext,
+    ) -> Decision;
     /// `id` was added to `places`. Returns places to revoke.
     fn accepted(
         &mut self,
         _id: PlaceId,
-        _places: &PlaceSet,
+        _places: &PlaceSet<W>,
         _ctx: &ComposeContext,
     ) -> Vec<PlaceId> {
         Vec::new()
     }
     /// `cand` was removed from the places (revoked)
-    fn removed(&mut self, _cand: &Candidate, _places: &PlaceSet) {}
+    fn removed(&mut self, _cand: &Candidate<W>, _places: &PlaceSet<W>) {}
     /// Keep `cand`, which this composer deferred
-    fn defer(&mut self, _cand: Candidate) {}
+    fn defer(&mut self, _cand: Candidate<W>) {}
     /// Take all deferred places for re-evaluation
-    fn take_deferred(&mut self) -> Vec<Candidate> {
+    fn take_deferred(&mut self) -> Vec<Candidate<W>> {
         Vec::new()
     }
     /// Whether the search should stop (e.g., because the model is precise enough)
@@ -148,14 +152,14 @@ pub(crate) struct CompositionCounts {
 }
 
 /// The composer chain and the places it selected
-pub(crate) struct Composition<'a> {
-    places: PlaceSet,
-    chain: Vec<Box<dyn Composer + 'a>>,
+pub(crate) struct Composition<'a, const W: usize> {
+    places: PlaceSet<W>,
+    chain: Vec<Box<dyn Composer<W> + 'a>>,
     pub(crate) counts: CompositionCounts,
     pub(crate) time: Duration,
 }
 
-impl std::fmt::Debug for Composition<'_> {
+impl<const W: usize> std::fmt::Debug for Composition<'_, W> {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("Composition")
             .field("places", &self.places.len())
@@ -165,9 +169,9 @@ impl std::fmt::Debug for Composition<'_> {
     }
 }
 
-impl<'a> Composition<'a> {
+impl<'a, const W: usize> Composition<'a, W> {
     /// A composition with the given chain (an empty chain accepts every fitting place)
-    pub(crate) fn new(chain: Vec<Box<dyn Composer + 'a>>) -> Self {
+    pub(crate) fn new(chain: Vec<Box<dyn Composer<W> + 'a>>) -> Self {
         Composition {
             places: PlaceSet::default(),
             chain,
@@ -177,14 +181,14 @@ impl<'a> Composition<'a> {
     }
 
     /// Propose a fitting place
-    pub(crate) fn propose(&mut self, cand: Candidate, ctx: &ComposeContext) -> Decision {
+    pub(crate) fn propose(&mut self, cand: Candidate<W>, ctx: &ComposeContext) -> Decision {
         let started = Instant::now();
         let d = self.propose_inner(cand, ctx);
         self.time += started.elapsed();
         d
     }
 
-    fn propose_inner(&mut self, cand: Candidate, ctx: &ComposeContext) -> Decision {
+    fn propose_inner(&mut self, cand: Candidate<W>, ctx: &ComposeContext) -> Decision {
         self.counts.proposed += 1;
         if self.places.contains(&cand.place) {
             self.counts.rejected += 1;
@@ -251,12 +255,12 @@ impl<'a> Composition<'a> {
 
     #[cfg(test)]
     /// The selected places
-    pub(crate) fn places(&self) -> &PlaceSet {
+    pub(crate) fn places(&self) -> &PlaceSet<W> {
         &self.places
     }
 
     /// Finish, returning the selected places
-    pub(crate) fn finish(self) -> Vec<Candidate> {
+    pub(crate) fn finish(self) -> Vec<Candidate<W>> {
         self.places.into_candidates()
     }
 }

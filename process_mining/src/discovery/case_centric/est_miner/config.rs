@@ -112,6 +112,20 @@ pub struct EstMinerConfig {
     pub max_in: Option<usize>,
     /// Maximal number of outgoing activities `|O|` of a place (`None` for no limit)
     pub max_out: Option<usize>,
+    /// Interest threshold `λ ∈ [0, 1]` for pruning uninteresting places (`None` to disable)
+    ///
+    /// The interest score of a place `(I|O)` is the minimum, over `a ∈ I` and `b ∈ O`, of the
+    /// fraction of traces containing both `a` and `b` in which `b` eventually follows `a`
+    /// (Mannel, Epstein & van der Aalst, Def. 9). Places below `λ` describe dependencies the log
+    /// barely supports; since the score can only decrease further down the candidate tree, their
+    /// whole subtrees are skipped. This heuristic drastically shrinks the search for logs with
+    /// many activities, but may skip fitting places.
+    pub lambda: Option<f64>,
+    /// Only keep the `k` activities occurring in the most traces (`None` to keep all)
+    ///
+    /// Events of other activities are removed from the traces before mining, so the net does
+    /// not contain them. Ties are broken by activity name.
+    pub max_activities: Option<usize>,
     /// Sigmoid delta place selection (`None` adds every fitting place)
     pub delta: Option<SigmoidDelta>,
     /// ETC-precision guided composition (`None` to disable)
@@ -138,6 +152,8 @@ impl Default for EstMinerConfig {
             max_depth: Some(5),
             max_in: None,
             max_out: None,
+            lambda: None,
+            max_activities: None,
             delta: None,
             etc: None,
             implicit_places: ImplicitPlaceRemoval::Concurrent,
@@ -177,6 +193,13 @@ impl EstMinerConfig {
                 ));
             }
         }
+        if let Some(l) = self.lambda {
+            if !in_unit(l) {
+                return Err(EstError::InvalidParameter(format!(
+                    "lambda must be in [0, 1], got {l}"
+                )));
+            }
+        }
         if let Some(e) = &self.etc {
             if !in_unit(e.rho) {
                 return Err(EstError::InvalidParameter(format!(
@@ -189,6 +212,7 @@ impl EstMinerConfig {
             ("max_depth", self.max_depth),
             ("max_in", self.max_in),
             ("max_out", self.max_out),
+            ("max_activities", self.max_activities),
         ] {
             if limit == Some(0) {
                 return Err(EstError::InvalidParameter(format!(

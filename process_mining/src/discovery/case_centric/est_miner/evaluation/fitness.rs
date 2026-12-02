@@ -9,8 +9,15 @@
 //! `p` is underfed (overfed) iff, for relative or aggregated fitness, more than `1 − τ` of the
 //! respective traces are underfed (overfed). Both are monotone in the candidate tree (Lemma 5.3),
 //! which the traversal uses to skip subtrees.
+//!
+//! The size of every group of traces is known before replaying (the traces containing an
+//! activity of the place, or a given activity), so evaluation can stop as soon as the place
+//! cannot be fitting anymore and the statuses needed for pruning are known.
 
-use super::super::{act_set::VariantSet, log::EstLog, place::Place};
+use super::super::{act_set::Act, log::EstLog, place::Place};
+
+/// Places with at most this many activities keep their per-activity counters on the stack
+const SMALL: usize = 32;
 
 /// Tolerance of threshold comparisons, so that, e.g., `4/5 ≥ 0.8` holds
 const EPS: f64 = 1e-9;
@@ -35,99 +42,161 @@ pub(crate) struct PlaceEvaluation {
     /// Underfed with respect to relative or aggregated fitness
     pub(crate) underfed: bool,
     /// Overfed with respect to relative or aggregated fitness
+    ///
+    /// If the evaluation stopped early, `false` may also mean unknown; this only costs pruning.
     pub(crate) overfed: bool,
-    /// Combined fitness value
+    /// Combined fitness value (an upper bound if the evaluation stopped early, which only
+    /// happens for unfitting places)
     pub(crate) fitness: f64,
-    /// The variants the place can replay (including those it is not connected to); only kept
-    /// for fitting places
-    pub(crate) fitting_variants: Option<VariantSet>,
-    /// Number of traces the place can replay
+    /// The variants the place cannot replay, ascending; only kept for fitting places
+    pub(crate) unfitting_variants: Vec<u32>,
+    /// Number of traces the place can replay (complete for fitting places)
     pub(crate) fitting_traces: u64,
 }
 
-/// Counts for one group of traces (activated by a set of activities)
+/// Unfitting traces of one group (traces activated by a set of activities)
 #[derive(Default, Clone, Copy)]
 struct Counts {
-    total: u64,
-    fitting: u64,
+    unfitting: u64,
     underfed: u64,
     overfed: u64,
 }
 
 impl Counts {
+    #[inline]
     fn add(&mut self, w: u64, underfed: bool, overfed: bool) {
-        self.total += w;
+        self.unfitting += w;
         if underfed {
             self.underfed += w;
         }
         if overfed {
             self.overfed += w;
         }
-        if !underfed && !overfed {
-            self.fitting += w;
-        }
     }
 }
 
 /// Evaluate `place` on all variants of `log` with threshold `tau`
-pub(crate) fn evaluate_place<L: EstLog + ?Sized>(
+///
+/// Stops early once the place cannot be fitting and the statuses the candidate tree needs are
+/// known: underfed, and overfed if the place has preset children (`|O| = 1`).
+pub(crate) fn evaluate_place<const W: usize, L: EstLog<W> + ?Sized>(
     log: &L,
-    place: &Place,
+    place: &Place<W>,
     tau: f64,
 ) -> PlaceEvaluation {
+    evaluate(log, place, tau, true)
+}
+
+/// Like [`evaluate_place`], but always replays all variants
+#[cfg(test)]
+pub(crate) fn evaluate_place_exact<const W: usize, L: EstLog<W> + ?Sized>(
+    log: &L,
+    place: &Place<W>,
+    tau: f64,
+) -> PlaceEvaluation {
+    evaluate(log, place, tau, false)
+}
+
+fn evaluate<const W: usize, L: EstLog<W> + ?Sized>(
+    log: &L,
+    place: &Place<W>,
+    tau: f64,
+    early_exit: bool,
+) -> PlaceEvaluation {
     let acts = place.activities();
-    let act_list: Vec<u8> = acts.iter().collect();
+    let freq = log.trace_frequencies();
+    // Places are small; larger ones (only without a depth limit) use the heap
+    let mut act_stack: [Act; SMALL] = [0; SMALL];
+    let act_heap: Vec<Act>;
+    let act_list: &[Act] = if acts.len() <= SMALL {
+        let mut k = 0;
+        for a in acts.iter() {
+            act_stack[k] = a;
+            k += 1;
+        }
+        &act_stack[..k]
+    } else {
+        act_heap = acts.iter().collect();
+        &act_heap
+    };
+    let k = act_list.len();
+    // Group sizes are known up front
+    let weights = log.weights();
+    let contains = log.contains();
+    let rel_total: u64 = weights
+        .iter()
+        .zip(contains)
+        .filter(|(_, c)| c.intersects(acts))
+        .map(|(w, _)| *w)
+        .sum();
+    let totals = || std::iter::once(rel_total).chain(act_list.iter().map(|&a| freq[a as usize]));
+
     let mut rel = Counts::default();
-    let mut per_act = vec![Counts::default(); act_list.len()];
-    let n = log.num_variants();
-    let mut fitting_variants = VariantSet::new(n);
+    let mut per_act_stack = [Counts::default(); SMALL];
+    let mut per_act_heap: Vec<Counts>;
+    let per_act: &mut [Counts] = if k <= SMALL {
+        &mut per_act_stack[..k]
+    } else {
+        per_act_heap = vec![Counts::default(); k];
+        &mut per_act_heap
+    };
+    let mut unfitting_variants: Vec<u32> = Vec::new();
     let mut fitting_traces = 0;
-    for (v, (&w, &contains)) in log.weights().iter().zip(log.contains()).enumerate() {
-        if !contains.intersects(acts) {
+    let need_overfed = place.output.len() == 1;
+    let mut stopped = false;
+    for (v, (&w, &c)) in weights.iter().zip(contains).enumerate() {
+        if !c.intersects(acts) {
             // Not connected to the place: trivially replayable
-            fitting_variants.insert(v);
             fitting_traces += w;
             continue;
         }
         let r = log.replay(v, place);
+        if r.fitting() {
+            fitting_traces += w;
+            continue;
+        }
+        unfitting_variants.push(v as u32);
         rel.add(w, r.underfed, r.overfed);
         for (i, &a) in act_list.iter().enumerate() {
-            if contains.contains(a) {
+            if c.contains(a) {
                 per_act[i].add(w, r.underfed, r.overfed);
             }
         }
-        if r.fitting() {
-            fitting_variants.insert(v);
-            fitting_traces += w;
+        if early_exit {
+            let groups = || std::iter::once(&rel).chain(per_act.iter()).zip(totals());
+            let impossible = groups().any(|(g, total)| !frac_ge(total - g.unfitting, total, tau));
+            if impossible {
+                let underfed = groups().any(|(g, t)| frac_gt(g.underfed, t, 1.0 - tau));
+                let overfed = groups().any(|(g, t)| frac_gt(g.overfed, t, 1.0 - tau));
+                if underfed && (overfed || !need_overfed) {
+                    stopped = true;
+                    break;
+                }
+            }
         }
     }
-    let ratio = |c: &Counts| {
-        if c.total == 0 {
-            1.0
-        } else {
-            c.fitting as f64 / c.total as f64
-        }
-    };
-    let groups = std::iter::once(&rel).chain(per_act.iter());
-    let mut fitting = true;
+    let mut fitting = !stopped;
     let mut underfed = false;
     let mut overfed = false;
     let mut fitness: f64 = 1.0;
-    for c in groups {
-        if c.total == 0 {
+    for (g, total) in std::iter::once(&rel).chain(per_act.iter()).zip(totals()) {
+        if total == 0 {
             continue;
         }
-        fitting &= frac_ge(c.fitting, c.total, tau);
-        underfed |= frac_gt(c.underfed, c.total, 1.0 - tau);
-        overfed |= frac_gt(c.overfed, c.total, 1.0 - tau);
-        fitness = fitness.min(ratio(c));
+        fitting &= frac_ge(total - g.unfitting, total, tau);
+        underfed |= frac_gt(g.underfed, total, 1.0 - tau);
+        overfed |= frac_gt(g.overfed, total, 1.0 - tau);
+        fitness = fitness.min((total - g.unfitting) as f64 / total as f64);
+    }
+    if !fitting {
+        unfitting_variants = Vec::new();
     }
     PlaceEvaluation {
         fitting,
         underfed,
         overfed,
         fitness,
-        fitting_variants: fitting.then_some(fitting_variants),
+        unfitting_variants,
         fitting_traces,
     }
 }
@@ -145,7 +214,7 @@ mod tests {
 
     /// Log over named activities; variants are given as names separated by spaces, without
     /// start and end
-    pub(crate) fn seq_log(acts: &[&str], variants: &[(&str, u64)]) -> SequenceLog {
+    pub(crate) fn seq_log(acts: &[&str], variants: &[(&str, u64)]) -> SequenceLog<2> {
         let mut activities: Vec<String> = acts.iter().map(|s| s.to_string()).collect();
         let start = activities.len() as Act;
         activities.push("__START".into());
@@ -164,7 +233,7 @@ mod tests {
         SequenceLog::from_variants(activities.clone(), start, end, vs)
     }
 
-    fn set(log: &SequenceLog, names: &[&str]) -> ActSet {
+    fn set(log: &SequenceLog<2>, names: &[&str]) -> ActSet<2> {
         names
             .iter()
             .map(|n| log.activities().iter().position(|a| a == n).unwrap() as Act)

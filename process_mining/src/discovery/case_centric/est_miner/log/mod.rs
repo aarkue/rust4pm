@@ -31,9 +31,9 @@ impl VariantReplay {
     }
 }
 
-/// A log of weighted trace variants over at most 128 activities, each starting with a unique
+/// A log of weighted trace variants over at most `64 · W` activities, each starting with a unique
 /// artificial start activity and ending with a unique artificial end activity
-pub(crate) trait EstLog: Sync {
+pub(crate) trait EstLog<const W: usize>: Sync {
     /// Activity names, indexed by [`Act`]
     fn activities(&self) -> &[String];
     /// The artificial start activity ▶
@@ -43,15 +43,24 @@ pub(crate) trait EstLog: Sync {
     /// Number of traces per variant
     fn weights(&self) -> &[u64];
     /// The activities occurring in each variant
-    fn contains(&self) -> &[ActSet];
+    fn contains(&self) -> &[ActSet<W>];
     /// Replay variant `variant` on `place`
-    fn replay(&self, variant: usize, place: &Place) -> VariantReplay;
+    fn replay(&self, variant: usize, place: &Place<W>) -> VariantReplay;
     /// For each activity occurring in the variant, the (1-based) index at which it first occurs
     ///
     /// For partial orders, this is the length of the longest chain from the start node.
     fn first_occurrences(&self, variant: usize) -> Vec<(Act, f64)>;
-    /// The variants as activity sequences, if the log is sequential
-    fn sequences(&self) -> Option<&[Vec<Act>]> {
+    /// Number of traces containing each activity, indexed by [`Act`]
+    fn trace_frequencies(&self) -> &[u64];
+    /// For each activity `b` of the variant, the activities `a` that `b` eventually follows in it
+    /// (`a` occurs before `b`; for partial orders, some `a` node is below some `b` node)
+    fn eventually_follows(&self, variant: usize) -> Vec<(Act, ActSet<W>)>;
+    /// Whether the variants are sequences (and [`EstLog::sequence`] returns them)
+    fn is_sequential(&self) -> bool {
+        false
+    }
+    /// Variant `variant` as an activity sequence, if the log is sequential
+    fn sequence(&self, _variant: usize) -> Option<&[Act]> {
         None
     }
 

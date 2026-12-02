@@ -19,6 +19,7 @@ use crate::{
         log::sequential::replay_sequence,
         place::Place,
         proposal::{
+            interest::Interest,
             ordering::avg_foi_ranks,
             traversal::{run_bfs, run_dfs, Counters, SearchSettings},
             tree::{CandidateTree, TreeLimits},
@@ -42,7 +43,7 @@ impl Rng {
 }
 
 /// A random log over `n_acts` activities named `a`, `b`, ...
-fn random_log(rng: &mut Rng, n_acts: usize) -> SequenceLog {
+fn random_log(rng: &mut Rng, n_acts: usize) -> SequenceLog<2> {
     let names: Vec<String> = (0..n_acts)
         .map(|i| ((b'a' + i as u8) as char).to_string())
         .collect();
@@ -65,10 +66,10 @@ fn random_log(rng: &mut Rng, n_acts: usize) -> SequenceLog {
 }
 
 /// All candidate places admitted by `limits` that are fitting
-fn brute_force_fitting(log: &SequenceLog, tau: f64, limits: TreeLimits) -> HashSet<Place> {
+fn brute_force_fitting(log: &SequenceLog<2>, tau: f64, limits: TreeLimits) -> HashSet<Place<2>> {
     let n = log.num_activities() as Act;
     let all: Vec<Act> = (0..n).collect();
-    let subsets = |exclude: Act| -> Vec<ActSet> {
+    let subsets = |exclude: Act| -> Vec<ActSet<2>> {
         let acts: Vec<Act> = all.iter().copied().filter(|a| *a != exclude).collect();
         (1u32..(1 << acts.len()))
             .map(|mask| {
@@ -95,13 +96,15 @@ fn brute_force_fitting(log: &SequenceLog, tau: f64, limits: TreeLimits) -> HashS
 }
 
 fn traversal_fitting(
-    log: &SequenceLog,
+    log: &SequenceLog<2>,
     tau: f64,
     limits: TreeLimits,
     bfs: bool,
     parallel: bool,
-) -> (Vec<Place>, u64) {
-    let tree = CandidateTree::new(avg_foi_ranks(log), log.start(), log.end(), limits);
+    lambda: Option<f64>,
+) -> (Vec<Place<2>>, u64) {
+    let interest = lambda.map(|l| Interest::new(log, l));
+    let tree = CandidateTree::new(avg_foi_ranks(log), log.start(), log.end(), limits, interest);
     let mut composition = Composition::new(Vec::new());
     let counters = Counters::default();
     let settings = SearchSettings {
@@ -146,8 +149,8 @@ fn traversal_finds_exactly_the_fitting_places() {
             ] {
                 let expected = brute_force_fitting(&log, tau, limits);
                 for bfs in [true, false] {
-                    let (found, evaluated) = traversal_fitting(&log, tau, limits, bfs, false);
-                    let found_set: HashSet<Place> = found.iter().copied().collect();
+                    let (found, evaluated) = traversal_fitting(&log, tau, limits, bfs, false, None);
+                    let found_set: HashSet<Place<2>> = found.iter().copied().collect();
                     assert_eq!(found.len(), found_set.len(), "duplicate proposals");
                     assert_eq!(found_set, expected, "round {round}, tau {tau}, bfs {bfs}");
                     let n = log.num_activities() as u32 - 1;
@@ -168,21 +171,47 @@ fn monotonicity_of_underfed_and_overfed() {
     for _ in 0..200 {
         let log = random_log(&mut rng, 4);
         let n = log.num_activities() as u64;
-        let rand_set = |rng: &mut Rng| -> ActSet {
-            let s: ActSet = (0..1 + rng.below(3)).map(|_| rng.below(n) as Act).collect();
+        let rand_set = |rng: &mut Rng| -> ActSet<2> {
+            let s: ActSet<2> = (0..1 + rng.below(3)).map(|_| rng.below(n) as Act).collect();
             s
         };
         let tau = [1.0, 0.7, 0.4][rng.below(3) as usize];
         let p = Place::new(rand_set(&mut rng), rand_set(&mut rng));
         let a = rng.below(n) as Act;
-        let e = evaluate_place(&log, &p, tau);
+        let e = evaluation::fitness::evaluate_place_exact(&log, &p, tau);
         if e.underfed {
             let more_out = Place::new(p.input, p.output.with(a));
-            assert!(evaluate_place(&log, &more_out, tau).underfed);
+            assert!(evaluation::fitness::evaluate_place_exact(&log, &more_out, tau).underfed);
         }
         if e.overfed {
             let more_in = Place::new(p.input.with(a), p.output);
-            assert!(evaluate_place(&log, &more_in, tau).overfed);
+            assert!(evaluation::fitness::evaluate_place_exact(&log, &more_in, tau).overfed);
+        }
+    }
+}
+
+#[test]
+fn early_exit_keeps_the_decisions() {
+    let mut rng = Rng(4242);
+    for _ in 0..400 {
+        let log = random_log(&mut rng, 4);
+        let n = log.num_activities() as u64;
+        let rand_set = |rng: &mut Rng| -> ActSet<2> {
+            (0..1 + rng.below(3)).map(|_| rng.below(n) as Act).collect()
+        };
+        let tau = [1.0, 0.8, 0.5, 0.2][rng.below(4) as usize];
+        let p = Place::new(rand_set(&mut rng), rand_set(&mut rng));
+        let fast = evaluate_place(&log, &p, tau);
+        let exact = evaluation::fitness::evaluate_place_exact(&log, &p, tau);
+        assert_eq!(fast.fitting, exact.fitting);
+        assert_eq!(fast.underfed, exact.underfed);
+        // Overfed may only be missed where the tree does not use it (|O| > 1)
+        assert!(!fast.overfed || exact.overfed);
+        if p.output.len() == 1 {
+            assert_eq!(fast.overfed, exact.overfed);
+        }
+        if exact.fitting {
+            assert_eq!(fast, exact);
         }
     }
 }
@@ -252,7 +281,8 @@ fn replayable(r: &EstResult, trace: &[&str]) -> bool {
     seq.extend(trace.iter().map(|a| idx(a)));
     seq.push(idx(END_ACTIVITY));
     r.places.iter().all(|p| {
-        let place = Place::new(
+        // The widest sets, so the helper works for logs of any size
+        let place = Place::<16>::new(
             p.inputs.iter().map(|a| idx(a)).collect(),
             p.outputs.iter().map(|a| idx(a)).collect(),
         );
@@ -412,9 +442,8 @@ fn implicit_place_removal_preserves_the_language() {
         let n = 3 + round % 2;
         let log = random_log(&mut rng, n);
         let proj = names_log(
-            &log.sequences()
-                .unwrap()
-                .iter()
+            &(0..log.num_variants())
+                .map(|v| log.sequence(v).unwrap())
                 .zip(log.weights())
                 .map(|(t, w)| {
                     let names: Vec<&str> = t[1..t.len() - 1]
@@ -483,7 +512,7 @@ fn etc_precision_matches_escaping_edges_precision() {
         escaping_edges_precision, EscapingEdgesOptions, LogPaths, TraceEnds,
     };
     let proj = noisy_log();
-    let seq = SequenceLog::from_projection(&proj).unwrap();
+    let seq = SequenceLog::<2>::from_projection(&proj).unwrap();
     for rho in [0.5, 0.8, 1.0] {
         let config = EstMinerConfig {
             etc: Some(EtcComposerConfig { rho }),
@@ -749,5 +778,239 @@ mod partial_orders {
     #[test]
     fn binding_is_registered() {
         assert!(crate::bindings::get_fn_binding("process_mining::discover_est2_net").is_some());
+    }
+}
+
+#[test]
+fn classifier_entry_point_matches_projection() {
+    use crate::core::event_data::case_centric::EventLogClassifier;
+    use crate::test_utils::get_test_data_path;
+    use crate::{EventLog, Importable};
+    let log =
+        EventLog::import_from_path(get_test_data_path().join("xes").join("RepairExample.xes"))
+            .unwrap();
+    let proj = EventLogActivityProjection::from(&log);
+    let config = EstMinerConfig {
+        max_depth: Some(3),
+        tau: 0.8,
+        ..Default::default()
+    };
+    let via_projection = discover_est(&proj, &config).unwrap();
+    let via_log = discover_est_from_log(&log, &EventLogClassifier::default(), &config).unwrap();
+    assert_eq!(via_log.places, via_projection.places);
+    assert_eq!(
+        serde_json::to_value(&via_log.net).unwrap(),
+        serde_json::to_value(&via_projection.net).unwrap()
+    );
+    assert_eq!(
+        via_log.stats.without_timings(),
+        via_projection.stats.without_timings()
+    );
+    // Activity name and lifecycle transition: start and complete become separate activities
+    let lifecycle = EventLogClassifier {
+        name: "Activity+Lifecycle".to_string(),
+        keys: vec![
+            "concept:name".to_string(),
+            "lifecycle:transition".to_string(),
+        ],
+    };
+    let r = discover_est_from_log(&log, &lifecycle, &config).unwrap();
+    let visible = |r: &EstResult| {
+        r.net
+            .net
+            .transitions()
+            .filter(|(_, t)| t.label.is_some())
+            .count()
+    };
+    assert!(visible(&r) > visible(&via_projection));
+    assert!(r
+        .net
+        .net
+        .transitions()
+        .filter_map(|(_, t)| t.label.as_deref())
+        .all(|l| l.contains('+')));
+}
+
+#[test]
+fn lambda_pruning_keeps_exactly_the_interesting_fitting_places() {
+    let mut rng = Rng(0xA5A5_1234);
+    for round in 0..40 {
+        let log = random_log(&mut rng, 2 + round % 3);
+        for tau in [1.0, 0.7] {
+            for lambda in [0.0, 0.5, 1.0] {
+                let interest = Interest::new(&log, lambda);
+                let expected: HashSet<Place<2>> = brute_force_fitting(&log, tau, TreeLimits::NONE)
+                    .into_iter()
+                    .filter(|p| interest.place_score(p) >= lambda - 1e-12)
+                    .collect();
+                for bfs in [true, false] {
+                    let (found, _) =
+                        traversal_fitting(&log, tau, TreeLimits::NONE, bfs, false, Some(lambda));
+                    let found: HashSet<Place<2>> = found.into_iter().collect();
+                    assert_eq!(found, expected, "round {round}, tau {tau}, lambda {lambda}");
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn lambda_zero_changes_nothing() {
+    let log = noisy_log();
+    for config in config_variants() {
+        let plain = discover_est(&log, &config).unwrap();
+        let with_lambda = discover_est(
+            &log,
+            &EstMinerConfig {
+                lambda: Some(0.0),
+                ..config.clone()
+            },
+        )
+        .unwrap();
+        assert_eq!(plain.places, with_lambda.places);
+        assert_eq!(
+            plain.stats.without_timings(),
+            with_lambda.stats.without_timings()
+        );
+    }
+}
+
+#[test]
+fn lambda_skips_unsupported_dependencies() {
+    // Order paper, Sec. 5: (a,b|e,f) fits but a and f never occur together; with λ = 1 only
+    // places backed by the eventually-follows relation remain
+    let log = names_log(&[("a c d e", 5), ("b c d f", 5)]);
+    let config = EstMinerConfig {
+        implicit_places: ImplicitPlaceRemoval::None,
+        merge_self_loop_places: false,
+        ..Default::default()
+    };
+    let all = discover_est(&log, &config).unwrap();
+    let pruned = discover_est(
+        &log,
+        &EstMinerConfig {
+            lambda: Some(1.0),
+            ..config
+        },
+    )
+    .unwrap();
+    assert!(has_place(&all, &["a", "b"], &["e", "f"]));
+    assert!(!has_place(&pruned, &["a", "b"], &["e", "f"]));
+    assert!(has_place(&pruned, &["a"], &["e"]));
+    assert!(has_place(&pruned, &["b"], &["f"]));
+    assert!(pruned.stats.interest_pruned_subtrees > 0);
+    assert!(pruned.stats.candidates_visited < all.stats.candidates_visited);
+}
+
+#[test]
+fn wider_activity_sets_give_identical_results() {
+    use crate::core::event_data::case_centric::utils::activity_log::from_activity_projection;
+    let proj = noisy_log();
+    let (labels, activity_log) = from_activity_projection(&proj);
+    let narrow = SequenceLog::<2>::from_activity_log(&labels, &activity_log).unwrap();
+    let wide = SequenceLog::<8>::from_activity_log(&labels, &activity_log).unwrap();
+    for config in config_variants() {
+        let a = run(&narrow, &config, &Control::new(), false).unwrap();
+        let b = run(&wide, &config, &Control::new(), false).unwrap();
+        assert_eq!(a.places, b.places, "{config:?}");
+        assert_eq!(
+            serde_json::to_value(&a.net).unwrap(),
+            serde_json::to_value(&b.net).unwrap()
+        );
+        assert_eq!(a.stats.without_timings(), b.stats.without_timings());
+    }
+}
+
+#[test]
+fn logs_with_many_activities_are_mined() {
+    // 140 activities in two chains: needs the 256-bit sets
+    let a: Vec<String> = (0..70).map(|i| format!("a{i:03}")).collect();
+    let b: Vec<String> = (0..70).map(|i| format!("b{i:03}")).collect();
+    let t1 = a.iter().chain(&b).cloned().collect::<Vec<_>>().join(" ");
+    let t2 = b.iter().chain(&a).cloned().collect::<Vec<_>>().join(" ");
+    let log = names_log(&[(t1.as_str(), 3), (t2.as_str(), 2)]);
+    let config = EstMinerConfig {
+        max_depth: Some(2),
+        lambda: Some(1.0),
+        // Every ordered pair within a chain fits; checking them pairwise for implicitness
+        // would dominate this test
+        implicit_places: ImplicitPlaceRemoval::None,
+        ..Default::default()
+    };
+    let r = discover_est(&log, &config).unwrap();
+    let visible = r
+        .net
+        .net
+        .transitions()
+        .filter(|(_, t)| t.label.is_some())
+        .count();
+    assert_eq!(visible, 140);
+    assert!(has_place(&r, &["a000"], &["a001"]));
+    let t1: Vec<&str> = t1.split(' ').collect();
+    assert!(replayable(&r, &t1));
+    let mut broken = t1.clone();
+    broken.swap(0, 1);
+    assert!(!replayable(&r, &broken));
+    // More than the maximum is still an error
+    let many: Vec<String> = (0..1100).map(|i| format!("x{i}")).collect();
+    let huge = names_log(&[(many.join(" ").as_str(), 1)]);
+    assert!(matches!(
+        discover_est(&huge, &config),
+        Err(EstError::TooManyActivities { .. })
+    ));
+}
+
+#[test]
+fn activity_filter_keeps_the_most_frequent_activities() {
+    let log = noisy_log();
+    let config = EstMinerConfig {
+        max_activities: Some(3),
+        ..Default::default()
+    };
+    let r = discover_est(&log, &config).unwrap();
+    let labels: BTreeSet<String> = r
+        .net
+        .net
+        .transitions()
+        .filter_map(|(_, t)| t.label.clone())
+        .collect();
+    // a, b, c are in every trace; d and e are dropped
+    assert_eq!(
+        labels,
+        ["a", "b", "c"].iter().map(|s| s.to_string()).collect()
+    );
+    assert_eq!(
+        r.stats.filtered_activities,
+        vec!["d".to_string(), "e".to_string()]
+    );
+    // Keeping all of them changes nothing
+    let all = discover_est(
+        &log,
+        &EstMinerConfig {
+            max_activities: Some(5),
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    let plain = discover_est(&log, &EstMinerConfig::default()).unwrap();
+    assert_eq!(all.places, plain.places);
+    assert!(all.stats.filtered_activities.is_empty());
+}
+
+#[test]
+fn activity_filter_on_partial_orders_matches_sequences() {
+    use crate::core::event_data::case_centric::utils::partial_orders::PartialOrderActivityProjection;
+    let log = noisy_log();
+    let lpos = PartialOrderActivityProjection::from_activity_projection(&log);
+    for max in [2, 3, 4] {
+        let config = EstMinerConfig {
+            max_activities: Some(max),
+            tau: 0.8,
+            ..Default::default()
+        };
+        let seq = discover_est(&log, &config).unwrap();
+        let po = discover_est2(&lpos, &config).unwrap();
+        assert_eq!(seq.places, po.places, "max {max}");
+        assert_eq!(seq.stats.filtered_activities, po.stats.filtered_activities);
     }
 }

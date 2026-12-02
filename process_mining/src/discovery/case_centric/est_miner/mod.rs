@@ -18,6 +18,9 @@
 //!   Activities are ordered by their average first occurrence index (Mannel, Epstein & van der
 //!   Aalst), which lets underfed and overfed places cut large subtrees. The tree can be limited
 //!   by the number of activities connected to a place (`max_depth`, `max_in`, `max_out`).
+//!   With `lambda`, subtrees of places whose activities barely follow each other in the log are
+//!   skipped (λ-interesting places, Mannel, Epstein & van der Aalst), which makes logs with many
+//!   activities feasible. `max_activities` mines only the most frequent activities.
 //! - **Evaluation**: a place is fitting if its combined fitness, the minimum of relative and
 //!   aggregated fitness (Mannel & van der Aalst, 2024), is at least the noise threshold `tau`.
 //!   Candidates are evaluated in parallel; the result does not depend on it.
@@ -65,17 +68,49 @@ use serde::{Deserialize, Serialize};
 
 use crate::{
     core::event_data::case_centric::utils::{
+        activity_log::{from_activity_projection, project_event_log, ActivityLog},
         activity_projection::EventLogActivityProjection,
         partial_orders::{PartialOrderActivityProjection, PartialOrderBuildOptions},
     },
+    core::event_data::case_centric::EventLogClassifier,
     utils::control::Control,
     AcceptingPetriNet, EventLog,
 };
+
+/// Run `$body` with the constant `$w` set to the smallest activity set width (in 64-bit words)
+/// that fits `$n` activities (including start and end)
+macro_rules! with_width {
+    ($n:expr, $w:ident => $body:expr) => {
+        match act_set::width_for($n) {
+            Some(2) => {
+                const $w: usize = 2;
+                $body
+            }
+            Some(4) => {
+                const $w: usize = 4;
+                $body
+            }
+            Some(8) => {
+                const $w: usize = 8;
+                $body
+            }
+            Some(16) => {
+                const $w: usize = 16;
+                $body
+            }
+            _ => Err(EstError::TooManyActivities {
+                activities: $n.saturating_sub(2),
+                max: act_set::MAX_ACTIVITIES - 2,
+            }),
+        }
+    };
+}
 
 mod act_set;
 mod composition;
 mod config;
 mod evaluation;
+mod filter;
 mod firing_lpo;
 mod implicit;
 mod log;
@@ -102,6 +137,7 @@ use postprocessing::{
     self_loops::SelfLoopMerge, Model, PostContext, PostProcessor,
 };
 use proposal::{
+    interest::Interest,
     ordering::avg_foi_ranks,
     traversal::{run_bfs, run_dfs, Counters, SearchSettings},
     tree::{CandidateTree, TreeLimits},
@@ -137,9 +173,24 @@ pub fn discover_est(
     config: &EstMinerConfig,
     ctl: &Control<'_>,
 ) -> Result<EstResult, EstError> {
-    config.validate()?;
-    let log = SequenceLog::from_projection(log)?;
-    run(&log, config, ctl, false)
+    let (labels, activity_log) = from_activity_projection(log);
+    mine_sequences(&labels, &activity_log, config, ctl, false)
+}
+
+/// Discover an [`AcceptingPetriNet`] with the eST-Miner from an [`EventLog`], along with
+/// statistics of the run, classifying events with `classifier`
+///
+/// [`discover_est`] always uses the activity name (`concept:name`); here, any classifier works,
+/// e.g., activity name and lifecycle transition. See the [module documentation](self).
+#[controlled]
+pub fn discover_est_from_log(
+    log: &EventLog,
+    classifier: &EventLogClassifier,
+    config: &EstMinerConfig,
+    ctl: &Control<'_>,
+) -> Result<EstResult, EstError> {
+    let (labels, activity_log) = project_event_log(log, classifier);
+    mine_sequences(&labels, &activity_log, config, ctl, false)
 }
 
 /// Discover an [`AcceptingPetriNet`] with the eST-Miner
@@ -174,8 +225,14 @@ pub fn discover_est2(
     ctl: &Control<'_>,
 ) -> Result<EstResult, EstError> {
     config.validate()?;
-    let log = LpoLog::from_projection(log)?;
-    run(&log, config, ctl, false)
+    let (keep, dropped) = filter::partial_order_keep(log, config.max_activities);
+    let n = keep.iter().filter(|k| **k).count() + 2;
+    let mut result = with_width!(n, W => {
+        let lpos = LpoLog::<W>::from_projection(log, &keep)?;
+        run(&lpos, config, ctl, false)
+    })?;
+    result.stats.filtered_activities = dropped;
+    Ok(result)
 }
 
 /// Discover an [`AcceptingPetriNet`] from an event log with the eST² Miner, ordering events
@@ -194,15 +251,37 @@ pub fn discover_est2_net(
     Ok(ctl.discover_est2(&projection, &config)?.net)
 }
 
+/// Mine sequential variants given as an [`ActivityLog`] with activity names `labels`
+///
+/// Applies the activity filter and picks the smallest activity set width for the log.
+pub(crate) fn mine_sequences(
+    labels: &[String],
+    log: &ActivityLog,
+    config: &EstMinerConfig,
+    ctl: &Control<'_>,
+    label_start_end: bool,
+) -> Result<EstResult, EstError> {
+    config.validate()?;
+    let (filtered, dropped) = filter::filter_activity_log(labels, log, config.max_activities);
+    let log = filtered.as_ref().unwrap_or(log);
+    let n = log.activities().len() + 2;
+    let mut result = with_width!(n, W => {
+        let sequences = SequenceLog::<W>::from_activity_log(labels, log)?;
+        run(&sequences, config, ctl, label_start_end)
+    })?;
+    result.stats.filtered_activities = dropped;
+    Ok(result)
+}
+
 /// Run the eST-Miner on `log`
-pub(crate) fn run<L: EstLog>(
+pub(crate) fn run<const W: usize, L: EstLog<W>>(
     log: &L,
     config: &EstMinerConfig,
     ctl: &Control<'_>,
     label_start_end: bool,
 ) -> Result<EstResult, EstError> {
     config.validate()?;
-    if config.etc.is_some() && log.sequences().is_none() {
+    if config.etc.is_some() && !log.is_sequential() {
         return Err(EstError::IncompatibleOptions(
             "ETC-based composition is only available for sequential logs".to_string(),
         ));
@@ -216,7 +295,8 @@ pub(crate) fn run<L: EstLog>(
         max_in: config.max_in.unwrap_or(usize::MAX),
         max_out: config.max_out.unwrap_or(usize::MAX),
     };
-    let tree = CandidateTree::new(avg_foi_ranks(log), log.start(), log.end(), limits);
+    let interest = config.lambda.map(|lambda| Interest::new(log, lambda));
+    let tree = CandidateTree::new(avg_foi_ranks(log), log.start(), log.end(), limits, interest);
     // Every perfectly fitting place within the limits ends up in the model (or is implied by
     // it), which implicit place removal may rely on
     let complete = config.tau >= 1.0
@@ -224,8 +304,8 @@ pub(crate) fn run<L: EstLog>(
         && config.etc.is_none()
         && config.time_limit_ms.is_none();
 
-    let dyn_log: &dyn EstLog = log;
-    let mut chain: Vec<Box<dyn Composer + '_>> = Vec::new();
+    let dyn_log: &dyn EstLog<W> = log;
+    let mut chain: Vec<Box<dyn Composer<W> + '_>> = Vec::new();
     if let Some(delta) = config.delta {
         chain.push(Box::new(DeltaComposer::new(dyn_log, config.tau, delta)));
     }
@@ -255,7 +335,7 @@ pub(crate) fn run<L: EstLog>(
     let selected = candidates.len() as u64;
 
     let post_started = Instant::now();
-    let mut steps: Vec<Box<dyn PostProcessor>> = Vec::new();
+    let mut steps: Vec<Box<dyn PostProcessor<W>>> = Vec::new();
     if config.delta.is_some() {
         steps.push(Box::new(DeadActivityRemoval));
     }
@@ -312,6 +392,7 @@ pub(crate) fn run<L: EstLog>(
         candidates_visited: counters.visited.load(Relaxed),
         candidates_evaluated: counters.evaluated.load(Relaxed),
         candidates_inherited_overfed: counters.inherited_overfed.load(Relaxed),
+        interest_pruned_subtrees: tree.interest_pruned(),
         fitting_places: counters.fitting.load(Relaxed),
         proposed_places: counts.proposed,
         accepted_places: counts.accepted,
@@ -319,6 +400,7 @@ pub(crate) fn run<L: EstLog>(
         deferred_places: counts.deferred,
         revoked_places: counts.revoked,
         postprocessing_removed_places: (selected as usize).saturating_sub(places.len()) as u64,
+        filtered_activities: Vec::new(),
         removed_activities,
         final_places: places.len() as u64,
         precision,

@@ -77,7 +77,7 @@ For more details, see the [Examples README](https://github.com/aarkue/rust4pm/bl
   - Directly-Follows Graphs (DFG)
   - Alpha Miner
   - Inductive Miner (IM, `IMf`, `IMa` and the DFG variants `IMd` and `IMfd`)
-  - eST-Miner and eST² Miner for partially ordered traces (candidate tree traversal with avgFOI ordering, combined fitness, sigmoid delta place selection, ETC-precision guided composition, replay-based implicit place removal, parallel place evaluation)
+  - eST-Miner and eST² Miner for partially ordered traces (candidate tree traversal with avgFOI ordering, combined fitness, sigmoid delta place selection, ETC-precision guided composition, replay-based implicit place removal, λ-interest pruning, activity filtering, up to 1022 activities, parallel place evaluation)
   - Object-Centric DFG
   - Object-Centric Petri Nets
   - OC-DECLARE Constraints with Synchronization

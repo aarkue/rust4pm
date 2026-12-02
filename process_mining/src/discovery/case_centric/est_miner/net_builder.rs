@@ -19,12 +19,12 @@ use super::{
 ///
 /// With `label_start_end`, the start and end transitions get their activity names as labels
 /// instead of being silent.
-pub(crate) fn build_net(
+pub(crate) fn build_net<const W: usize>(
     names: &[String],
     start: Act,
     end: Act,
-    removed: ActSet,
-    places: &[Place],
+    removed: ActSet<W>,
+    places: &[Place<W>],
     label_start_end: bool,
 ) -> AcceptingPetriNet {
     let mut pn = PetriNet::new();
@@ -52,7 +52,7 @@ pub(crate) fn build_net(
         ArcType::transition_to_place(transitions[end as usize].unwrap(), sink),
         None,
     );
-    let mut sorted: Vec<(Vec<String>, Vec<String>, Place)> = places
+    let mut sorted: Vec<(Vec<String>, Vec<String>, Place<W>)> = places
         .iter()
         .map(|p| {
             let (i, o) = p.names(names);

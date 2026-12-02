@@ -4,14 +4,17 @@
 //! places can replay. Activities that occur in none of them may never be enabled, so they are
 //! removed with their arcs. A place left without ingoing or outgoing activities is dropped.
 
-use super::{super::act_set::ActSet, Model, PostContext, PostProcessor};
+use super::{
+    super::act_set::{Act, ActSet},
+    Model, PostContext, PostProcessor,
+};
 
 /// Removes activities that occur in no trace the model can replay
 #[derive(Debug, Clone, Copy, Default)]
 pub(crate) struct DeadActivityRemoval;
 
-impl PostProcessor for DeadActivityRemoval {
-    fn apply(&self, model: Model, ctx: &PostContext<'_>) -> Model {
+impl<const W: usize> PostProcessor<W> for DeadActivityRemoval {
+    fn apply(&self, model: Model<W>, ctx: &PostContext<'_, W>) -> Model<W> {
         let log = ctx.log;
         let mut alive = ActSet::singleton(log.start()).with(log.end());
         for v in 0..log.num_variants() {
@@ -21,7 +24,7 @@ impl PostProcessor for DeadActivityRemoval {
                 alive = alive.union(log.contains()[v]);
             }
         }
-        let all: ActSet = (0..log.num_activities() as u8).collect();
+        let all: ActSet<W> = (0..log.num_activities() as Act).collect();
         let dead = all.difference(alive).union(model.removed_activities);
         if dead.is_empty() {
             return model;

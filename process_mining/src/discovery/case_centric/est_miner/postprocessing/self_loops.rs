@@ -13,10 +13,10 @@ use super::{super::act_set::ActSet, super::place::Place, Model, PostContext, Pos
 #[derive(Debug, Clone, Copy, Default)]
 pub(crate) struct SelfLoopMerge;
 
-impl PostProcessor for SelfLoopMerge {
-    fn apply(&self, model: Model, _ctx: &PostContext<'_>) -> Model {
+impl<const W: usize> PostProcessor<W> for SelfLoopMerge {
+    fn apply(&self, model: Model<W>, _ctx: &PostContext<'_, W>) -> Model<W> {
         // (I \ O, O \ I) -> union of the self-loops; keep the order of first appearance
-        let mut loops: BTreeMap<(ActSet, ActSet), (usize, ActSet)> = BTreeMap::new();
+        let mut loops: BTreeMap<(ActSet<W>, ActSet<W>), (usize, ActSet<W>)> = BTreeMap::new();
         for (i, p) in model.places.iter().enumerate() {
             let key = (p.input.difference(p.output), p.output.difference(p.input));
             let l = p.input.intersection(p.output);
@@ -25,7 +25,7 @@ impl PostProcessor for SelfLoopMerge {
                 .and_modify(|(_, acc)| *acc = acc.union(l))
                 .or_insert((i, l));
         }
-        let mut merged: Vec<(usize, Place)> = loops
+        let mut merged: Vec<(usize, Place<W>)> = loops
             .into_iter()
             .map(|((i, o), (first, l))| (first, Place::new(i.union(l), o.union(l))))
             .collect();

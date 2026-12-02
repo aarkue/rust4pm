@@ -11,18 +11,18 @@ pub(crate) mod self_loops;
 
 /// The model being post-processed
 #[derive(Debug, Clone, PartialEq)]
-pub(crate) struct Model {
+pub(crate) struct Model<const W: usize> {
     /// Selected places
-    pub(crate) places: Vec<Place>,
+    pub(crate) places: Vec<Place<W>>,
     /// Activities removed from the model
-    pub(crate) removed_activities: ActSet,
+    pub(crate) removed_activities: ActSet<W>,
 }
 
 /// Context of post-processing
 #[derive(Clone, Copy)]
-pub(crate) struct PostContext<'a> {
+pub(crate) struct PostContext<'a, const W: usize> {
     /// The log
-    pub(crate) log: &'a dyn EstLog,
+    pub(crate) log: &'a dyn EstLog<W>,
     /// Whether all perfectly fitting places within the limits were selected (`τ = 1`, no
     /// selection, no early stop), which implicit place removal can rely on
     pub(crate) complete: bool,
@@ -30,7 +30,7 @@ pub(crate) struct PostContext<'a> {
     pub(crate) limits: super::proposal::tree::TreeLimits,
 }
 
-impl std::fmt::Debug for PostContext<'_> {
+impl<const W: usize> std::fmt::Debug for PostContext<'_, W> {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("PostContext")
             .field("complete", &self.complete)
@@ -40,17 +40,17 @@ impl std::fmt::Debug for PostContext<'_> {
 }
 
 /// One step of the post-processing pipeline
-pub(crate) trait PostProcessor {
+pub(crate) trait PostProcessor<const W: usize> {
     /// Transform the model
-    fn apply(&self, model: Model, ctx: &PostContext<'_>) -> Model;
+    fn apply(&self, model: Model<W>, ctx: &PostContext<'_, W>) -> Model<W>;
 }
 
 /// Run `steps` in order
-pub(crate) fn run_pipeline(
-    steps: &[Box<dyn PostProcessor>],
-    mut model: Model,
-    ctx: &PostContext<'_>,
-) -> Model {
+pub(crate) fn run_pipeline<const W: usize>(
+    steps: &[Box<dyn PostProcessor<W>>],
+    mut model: Model<W>,
+    ctx: &PostContext<'_, W>,
+) -> Model<W> {
     for s in steps {
         model = s.apply(model, ctx);
     }
