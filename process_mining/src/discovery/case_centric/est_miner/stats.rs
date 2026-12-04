@@ -29,8 +29,13 @@ pub struct EstStats {
     pub candidates_inherited_overfed: u64,
     /// Fitting candidate places
     pub fitting_places: u64,
+    /// Trace variants replayed on candidate places
+    pub variant_replays: u64,
     /// Subtrees of the candidate tree skipped because their root was not λ-interesting
     pub interest_pruned_subtrees: u64,
+    /// Subtrees of the candidate tree skipped because their root would connect a pair of
+    /// activities that is already connected (`uniwired`)
+    pub uniwired_pruned_subtrees: u64,
     /// Fitting places proposed to the composers
     pub proposed_places: u64,
     /// Places the composers accepted

@@ -11,6 +11,7 @@ use std::collections::{BTreeSet, HashSet};
 use super::*;
 
 mod specpp;
+mod uniwired;
 use crate::{
     core::event_data::case_centric::utils::activity_projection::{END_ACTIVITY, START_ACTIVITY},
     discovery::case_centric::est_miner::{
@@ -105,20 +106,20 @@ fn traversal_fitting(
 ) -> (Vec<Place<2>>, u64) {
     let interest = lambda.map(|l| Interest::new(log, l));
     let tree = CandidateTree::new(avg_foi_ranks(log), log.start(), log.end(), limits, interest);
-    let mut composition = Composition::new(Vec::new());
+    let mut targets = Compositions::new([(Composition::new(Vec::new()), 0)]);
     let counters = Counters::default();
     let settings = SearchSettings {
         tau,
         parallel,
         deadline: None,
-        extra_depth: 0,
     };
     let ctl = Control::new();
     if bfs {
-        run_bfs(log, &tree, &settings, &mut composition, &counters, &ctl).unwrap();
+        run_bfs(log, &tree, &settings, &mut targets, &counters, &ctl).unwrap();
     } else {
-        run_dfs(log, &tree, &settings, &mut composition, &counters, &ctl).unwrap();
+        run_dfs(log, &tree, &settings, &mut targets, &counters, &ctl).unwrap();
     }
+    let composition = targets.targets.pop().unwrap().composition;
     (
         composition.finish().into_iter().map(|c| c.place).collect(),
         counters
@@ -310,6 +311,22 @@ fn config_variants() -> Vec<EstMinerConfig> {
     vec![
         base.clone(),
         EstMinerConfig {
+            uniwired: true,
+            ..base.clone()
+        },
+        EstMinerConfig {
+            tau: 0.7,
+            uniwired: true,
+            delta: Some(SigmoidDelta::default()),
+            ..base.clone()
+        },
+        EstMinerConfig {
+            tau: 0.8,
+            uniwired: true,
+            etc: Some(EtcComposerConfig::default()),
+            ..base.clone()
+        },
+        EstMinerConfig {
             expansion: ExpansionStrategy::Dfs,
             ..base.clone()
         },
@@ -383,17 +400,133 @@ fn parallel_and_sequential_runs_are_identical() {
 }
 
 #[test]
+fn shared_traversals_give_the_same_results_as_separate_runs() {
+    use crate::test_utils::get_test_data_path;
+    use crate::{EventLog, Importable};
+    let repair =
+        EventLog::import_from_path(get_test_data_path().join("xes").join("RepairExample.xes"))
+            .unwrap();
+    let base = EstMinerConfig {
+        tau: 0.8,
+        max_depth: Some(4),
+        ..Default::default()
+    };
+    let delta = |delta: f64, extra_depth: usize| SigmoidDelta {
+        delta,
+        extra_depth,
+        ..Default::default()
+    };
+    let mut configs = vec![base.clone()];
+    for (d, extra) in [(0.05, 0), (0.1, 2), (0.2, 1)] {
+        configs.push(EstMinerConfig {
+            delta: Some(delta(d, extra)),
+            ..base.clone()
+        });
+    }
+    for rho in [1.0, 0.5, 0.3] {
+        configs.push(EstMinerConfig {
+            etc: Some(EtcComposerConfig { rho }),
+            ..base.clone()
+        });
+    }
+    configs.extend([
+        EstMinerConfig {
+            delta: Some(delta(0.1, 1)),
+            etc: Some(EtcComposerConfig::default()),
+            ..base.clone()
+        },
+        EstMinerConfig {
+            implicit_places: ImplicitPlaceRemoval::None,
+            merge_self_loop_places: false,
+            ..base.clone()
+        },
+        EstMinerConfig {
+            implicit_places: ImplicitPlaceRemoval::Final,
+            ..base.clone()
+        },
+        // Uniwired runs traverse on their own, even with the same traversal parameters
+        EstMinerConfig {
+            uniwired: true,
+            ..base.clone()
+        },
+        EstMinerConfig {
+            uniwired: true,
+            delta: Some(delta(0.1, 1)),
+            ..base.clone()
+        },
+        // Another traversal
+        EstMinerConfig {
+            tau: 1.0,
+            ..base.clone()
+        },
+        // Invalid
+        EstMinerConfig {
+            tau: 2.0,
+            ..base.clone()
+        },
+        EstMinerConfig {
+            expansion: ExpansionStrategy::Dfs,
+            ..base.clone()
+        },
+        EstMinerConfig {
+            expansion: ExpansionStrategy::Dfs,
+            etc: Some(EtcComposerConfig { rho: 0.5 }),
+            ..base.clone()
+        },
+        EstMinerConfig {
+            max_activities: Some(4),
+            ..base.clone()
+        },
+        EstMinerConfig {
+            max_activities: Some(4),
+            delta: Some(delta(0.1, 0)),
+            ..base
+        },
+    ]);
+    for log in [noisy_log(), EventLogActivityProjection::from(&repair)] {
+        let shared = discover_est_many(&log, &configs);
+        assert_eq!(shared.len(), configs.len());
+        let mut reasons = HashSet::new();
+        for (config, shared) in configs.iter().zip(shared) {
+            match discover_est(&log, config) {
+                Ok(separate) => {
+                    let shared = shared.unwrap();
+                    assert_eq!(shared.places, separate.places, "{config:?}");
+                    assert_eq!(
+                        serde_json::to_value(&shared.net).unwrap(),
+                        serde_json::to_value(&separate.net).unwrap()
+                    );
+                    assert_eq!(
+                        shared.stats.without_timings(),
+                        separate.stats.without_timings(),
+                        "{config:?}"
+                    );
+                    reasons.insert(format!("{:?}", separate.stats.stop_reason));
+                }
+                Err(e) => assert_eq!(shared.unwrap_err(), e),
+            }
+        }
+        // Some compositions stopped early while others of their traversal went on
+        assert!(reasons.contains("PrecisionReached") && reasons.contains("Exhausted"));
+    }
+}
+
+#[test]
 fn delta_guarantees_fitness_and_no_dead_transitions() {
     let log = noisy_log();
     let total: u64 = log.traces.iter().map(|(_, w)| w).sum();
     for tau in [0.3, 0.5, 0.7, 0.9] {
-        for delta in [0.0, 0.1, 0.25] {
+        for (delta, uniwired) in [0.0, 0.1, 0.25]
+            .into_iter()
+            .flat_map(|d| [(d, false), (d, true)])
+        {
             let config = EstMinerConfig {
                 tau,
                 delta: Some(SigmoidDelta {
                     delta,
                     ..Default::default()
                 }),
+                uniwired,
                 ..Default::default()
             };
             let r = discover_est(&log, &config).unwrap();
@@ -408,7 +541,7 @@ fn delta_guarantees_fitness_and_no_dead_transitions() {
             }
             assert!(
                 fitting as f64 >= tau * total as f64 - 1e-9,
-                "tau {tau}, delta {delta}: {fitting}/{total}"
+                "tau {tau}, delta {delta}, uniwired {uniwired}: {fitting}/{total}"
             );
             // Every remaining activity occurs in a replayable trace
             for a in &log.activities {
@@ -488,6 +621,40 @@ fn implicit_place_removal_preserves_the_language() {
             }
         }
     }
+}
+
+#[cfg(feature = "est-lp")]
+#[test]
+fn lp_removes_implicit_places_the_pairwise_check_misses() {
+    // The other places of the delta runs on the noisy log include implicit ones
+    let log = noisy_log();
+    let mut fewer = false;
+    for tau in [0.5, 0.7] {
+        let mk = |lp| EstMinerConfig {
+            tau,
+            delta: Some(SigmoidDelta::default()),
+            lp_implicit_places: lp,
+            ..Default::default()
+        };
+        let pairwise = discover_est(&log, &mk(false)).unwrap();
+        let lp = discover_est(&log, &mk(true)).unwrap();
+        assert!(lp.places.iter().all(|p| pairwise.places.contains(p)));
+        fewer |= lp.places.len() < pairwise.places.len();
+    }
+    assert!(fewer);
+}
+
+#[cfg(not(feature = "est-lp"))]
+#[test]
+fn lp_implicit_places_need_the_feature() {
+    let config = EstMinerConfig {
+        lp_implicit_places: true,
+        ..Default::default()
+    };
+    assert!(matches!(
+        discover_est(&noisy_log(), &config),
+        Err(EstError::IncompatibleOptions(_))
+    ));
 }
 
 #[test]

@@ -37,7 +37,7 @@ fn bfs_candidates(log: &SequenceLog<2>) -> Vec<Place<2>> {
         let mut next = Vec::new();
         for n in &frontier {
             out.push(n.place);
-            next.extend(tree.children(n, NodeStatus::default()));
+            next.extend(tree.children(n, &NodeStatus::default()));
         }
         frontier = next;
     }

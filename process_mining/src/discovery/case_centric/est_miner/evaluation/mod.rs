@@ -6,5 +6,7 @@
 //! ([`implicit`](super::implicit)).
 
 pub(crate) mod fitness;
+pub(crate) mod incremental;
 
-pub(crate) use fitness::{evaluate_place, PlaceEvaluation};
+pub(crate) use fitness::{evaluate_place, evaluate_place_with, PlaceEvaluation};
+pub(crate) use incremental::Trajectory;

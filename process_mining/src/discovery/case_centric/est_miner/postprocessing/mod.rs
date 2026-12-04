@@ -7,6 +7,8 @@ use super::{act_set::ActSet, log::EstLog, place::Place};
 
 pub(crate) mod dead_activities;
 pub(crate) mod final_ipr;
+#[cfg(feature = "est-lp")]
+pub(crate) mod lp_ipr;
 pub(crate) mod self_loops;
 
 /// The model being post-processed

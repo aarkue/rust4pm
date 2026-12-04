@@ -60,6 +60,8 @@ parquet = { version = "60", default-features = false, features = [
 bytes = { version = "1", optional = true }
 graphlay = { version = "0.4.0", default-features = false, features = ["svg", "parallel", "serde"], optional = true }
 log = "0.4"
+# Only for `est-lp`: a pure-Rust LP solver (also builds for wasm32)
+microlp = { version = "0.8.0", optional = true }
 
 # `Uuid::new_v4` has no source of randomness on wasm32-unknown-unknown without this.
 [target.'cfg(all(target_arch = "wasm32", target_os = "unknown"))'.dependencies]
@@ -72,6 +74,10 @@ dhat = "0.3.3"
 
 [features]
 default = ["visualization"]
+
+# Lets the eST-Miner remove implicit places with a linear program (structural implicitness), which
+# finds places implied by any combination of other places, not only by pairs
+est-lp = ["dep:microlp"]
 
 # Enables OCEL 2.0 SQLite/DuckDB import and export functionality
 # Note: this might not work on certain architectures or machines if SQLite is not available/cannot be build
@@ -141,7 +147,7 @@ bindings = [
    "graphlay?/schemars",
 ]
 
-all = ["ocel-sqlite","ocel-duckdb-bundled","extraction-blueprint","extraction-dbcon","extraction-dbcon-postgres","extraction-dbcon-duckdb-bundled","ocel-bundle","ocel-bundle-parquet","dataframes", "log-splitting", "token-based-replay", "bindings", "visualization" ]
+all = ["ocel-sqlite","ocel-duckdb-bundled","extraction-blueprint","extraction-dbcon","extraction-dbcon-postgres","extraction-dbcon-duckdb-bundled","ocel-bundle","ocel-bundle-parquet","dataframes", "log-splitting", "token-based-replay", "bindings", "visualization", "est-lp" ]
 
 [package.metadata.docs.rs]
 # The same set as `all`, listed explicitly so a feature docs.rs cannot build can be dropped
@@ -161,6 +167,7 @@ features = [
     "token-based-replay",
     "bindings",
     "visualization",
+    "est-lp",
 ]
 rustdoc-args = ["--cfg", "docsrs"]
 

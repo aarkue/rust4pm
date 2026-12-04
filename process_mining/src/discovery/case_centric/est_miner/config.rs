@@ -132,8 +132,29 @@ pub struct EstMinerConfig {
     pub etc: Option<EtcComposerConfig>,
     /// Implicit place removal
     pub implicit_places: ImplicitPlaceRemoval,
+    /// After implicit place removal, also remove places implied by any non-negative combination
+    /// of other places, found with the linear program of Garcia-Valles & Colom (1999)
+    ///
+    /// The pairwise criterion of `implicit_places` misses places implied by three or more places
+    /// or by weighted sums. A place is only removed if it is implicit for the initial marking and,
+    /// in the reverse net, for the final marking, so the traces the net accepts (and its
+    /// fitness) stay the same. Needs the `est-lp` feature, and is on by default if it is
+    /// enabled. Has no effect if `implicit_places` is [`ImplicitPlaceRemoval::None`].
+    pub lp_implicit_places: bool,
     /// Merge places that only differ in self-loops
     pub merge_self_loop_places: bool,
+    /// Discover a uniwired net: at most one place connects any pair of activities
+    ///
+    /// Follows Mannel & van der Aalst, "Finding Uniwired Petri Nets Using eST-Miner" (2019): the
+    /// tree is traversed breadth-first, so each pair of activities is connected by the simplest
+    /// fitting place. Of the fitting places of a level that connect the same pair, the one
+    /// with the highest directly-follows score `Σ_{x∈I, y∈O} #(x, y) / (|I|·|O|)` is chosen.
+    /// Once a place is selected, all candidates connecting one of its pairs are skipped with
+    /// their subtrees, which makes the search much faster. Places with self-loops are not
+    /// searched; instead, each selected place gets the self-loops it still fits with (each
+    /// activity at most one, preferring places with higher scores). Requires breadth-first
+    /// expansion.
+    pub uniwired: bool,
     /// Soft time limit for the search in milliseconds
     ///
     /// When reached, the search stops, the places found so far are post-processed and returned.
@@ -157,7 +178,9 @@ impl Default for EstMinerConfig {
             delta: None,
             etc: None,
             implicit_places: ImplicitPlaceRemoval::Concurrent,
+            lp_implicit_places: cfg!(feature = "est-lp"),
             merge_self_loop_places: true,
+            uniwired: false,
             time_limit_ms: None,
             parallel: true,
         }
@@ -192,6 +215,16 @@ impl EstMinerConfig {
                     "sigmoid delta place selection requires breadth-first expansion".to_string(),
                 ));
             }
+        }
+        if self.lp_implicit_places && !cfg!(feature = "est-lp") {
+            return Err(EstError::IncompatibleOptions(
+                "lp_implicit_places requires the `est-lp` feature".to_string(),
+            ));
+        }
+        if self.uniwired && self.expansion != ExpansionStrategy::Bfs {
+            return Err(EstError::IncompatibleOptions(
+                "uniwired discovery requires breadth-first expansion".to_string(),
+            ));
         }
         if let Some(l) = self.lambda {
             if !in_unit(l) {

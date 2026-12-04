@@ -46,6 +46,11 @@ pub(crate) trait EstLog<const W: usize>: Sync {
     fn contains(&self) -> &[ActSet<W>];
     /// Replay variant `variant` on `place`
     fn replay(&self, variant: usize, place: &Place<W>) -> VariantReplay;
+    /// The positions of activity `a` in variant `variant`, ascending, if the variants are
+    /// sequences
+    fn occurrences(&self, _variant: usize, _a: Act) -> Option<&[u32]> {
+        None
+    }
     /// For each activity occurring in the variant, the (1-based) index at which it first occurs
     ///
     /// For partial orders, this is the length of the longest chain from the start node.
@@ -62,6 +67,12 @@ pub(crate) trait EstLog<const W: usize>: Sync {
     /// Variant `variant` as an activity sequence, if the log is sequential
     fn sequence(&self, _variant: usize) -> Option<&[Act]> {
         None
+    }
+    /// The pairs `(a, b)` where `b` directly follows `a` in variant `variant`, once per
+    /// occurrence (for partial orders: a `b` node directly above an `a` node)
+    fn directly_follows(&self, variant: usize) -> Vec<(Act, Act)> {
+        self.sequence(variant)
+            .map_or_else(Vec::new, |s| s.windows(2).map(|w| (w[0], w[1])).collect())
     }
 
     /// Number of variants

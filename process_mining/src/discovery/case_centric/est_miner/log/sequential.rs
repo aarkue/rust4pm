@@ -276,6 +276,9 @@ impl<const W: usize> EstLog<W> for SequenceLog<W> {
         }
         replay_merged(&mut lists[..k])
     }
+    fn occurrences(&self, variant: usize, a: Act) -> Option<&[u32]> {
+        Some(self.positions(variant, a))
+    }
     fn eventually_follows(&self, variant: usize) -> Vec<(Act, ActSet<W>)> {
         let mut seen = ActSet::EMPTY;
         let mut before: Vec<ActSet<W>> = vec![ActSet::EMPTY; self.activities.len()];

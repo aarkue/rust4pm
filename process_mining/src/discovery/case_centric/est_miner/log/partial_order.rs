@@ -212,6 +212,21 @@ impl<const W: usize> EstLog<W> for LpoLog<W> {
             .map(|b| (b, before[b as usize]))
             .collect()
     }
+    fn directly_follows(&self, variant: usize) -> Vec<(Act, Act)> {
+        // The covering relation: x directly above u, with no node in between (nodes are in
+        // topological order)
+        let v = &self.variants[variant];
+        let n = v.labels.len();
+        let mut pairs = Vec::new();
+        for x in 0..n {
+            for u in 0..x {
+                if v.is_below(u, x) && !(u + 1..x).any(|w| v.is_below(u, w) && v.is_below(w, x)) {
+                    pairs.push((v.labels[u], v.labels[x]));
+                }
+            }
+        }
+        pairs
+    }
     fn first_occurrences(&self, variant: usize) -> Vec<(Act, f64)> {
         let v = &self.variants[variant];
         let mut first: HashMap<Act, usize> = HashMap::new();

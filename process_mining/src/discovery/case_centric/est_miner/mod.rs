@@ -23,13 +23,20 @@
 //!   activities feasible. `max_activities` mines only the most frequent activities.
 //! - **Evaluation**: a place is fitting if its combined fitness, the minimum of relative and
 //!   aggregated fitness (Mannel & van der Aalst, 2024), is at least the noise threshold `tau`.
-//!   Candidates are evaluated in parallel; the result does not depend on it.
+//!   Candidates are evaluated in parallel; the result does not depend on it. On sequential
+//!   traces, a child in the tree is replayed incrementally on its parent's events, merged with
+//!   the occurrences of the one activity it adds.
 //! - **Composition**: with [`SigmoidDelta`], places are only added if the whole net still
 //!   replays a fraction of `tau` of the log, preferring simple places. With
 //!   [`EtcComposerConfig`], places are only added if they increase the (ETC) precision of the
 //!   net, and places that no longer do are revoked (Groß, Mannel & van der Aalst). Implicit
 //!   places are removed concurrently or once at the end ([`ImplicitPlaceRemoval`]; Mannel,
-//!   Bergenthum & van der Aalst).
+//!   Bergenthum & van der Aalst). With the `est-lp` feature, places implied by any combination
+//!   of other places are removed at the end, too (`lp_implicit_places`).
+//!   With `uniwired`, at most one place connects any pair of activities (Mannel & van der
+//!   Aalst, "Finding Uniwired Petri Nets Using eST-Miner"): selecting a place skips all
+//!   candidates connecting one of its pairs, which prunes most of the tree and gives simple
+//!   nets that can still express long-term dependencies.
 //! - **Post-processing**: removal of activities no replayable trace contains (with delta
 //!   selection), merging of places that only differ in self-loops, and final removal of
 //!   implicit places.
@@ -43,6 +50,10 @@
 //!
 //! The search can be stopped early with a soft time limit; the places found so far are then
 //! post-processed and returned.
+//!
+//! [`discover_est_many`] mines a log with several configurations at once: configurations that
+//! only differ in how places are selected (e.g., a sweep over delta values) share one traversal
+//! of the candidate tree, with the same results as separate runs.
 //!
 //! # Example
 //! ```no_run
@@ -121,6 +132,7 @@ mod proposal;
 mod stats;
 #[cfg(test)]
 mod tests;
+mod uniwired;
 
 pub use config::{
     EstError, EstMinerConfig, EtcComposerConfig, ExpansionStrategy, ImplicitPlaceRemoval,
@@ -139,9 +151,10 @@ use postprocessing::{
 use proposal::{
     interest::Interest,
     ordering::avg_foi_ranks,
-    traversal::{run_bfs, run_dfs, Counters, SearchSettings},
+    traversal::{run_bfs, run_dfs, Compositions, Counters, SearchEnd, SearchSettings},
     tree::{CandidateTree, TreeLimits},
 };
+use uniwired::{DirectlyFollows, UniwiredComposer, UniwiredSelfLoops};
 
 /// A place of the discovered net, given by the names of its activities
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize, JsonSchema)]
@@ -175,6 +188,29 @@ pub fn discover_est(
 ) -> Result<EstResult, EstError> {
     let (labels, activity_log) = from_activity_projection(log);
     mine_sequences(&labels, &activity_log, config, ctl, false)
+}
+
+/// Discover nets with the eST-Miner for several configurations of the same log, sharing work
+/// between them
+///
+/// Returns one result per configuration, in order, each the same as that of [`discover_est`].
+/// Configurations that differ only in how places are selected (`delta`, `etc`,
+/// `implicit_places`, `merge_self_loop_places`) get the same fitting places from the candidate
+/// tree, so they share one traversal of it, which feeds a composition per configuration. This
+/// makes sweeps over these parameters, e.g., over the delta value, much faster than separate
+/// runs.
+///
+/// In a shared traversal, the configurations' soft time limit starts at the same time, and
+/// `search_ms` in the statistics is the time until the configuration's search ended, which
+/// includes the composition of the other configurations.
+#[controlled]
+pub fn discover_est_many(
+    log: &EventLogActivityProjection,
+    configs: &[EstMinerConfig],
+    ctl: &Control<'_>,
+) -> Vec<Result<EstResult, EstError>> {
+    let (labels, activity_log) = from_activity_projection(log);
+    mine_sequences_many(&labels, &activity_log, configs, ctl, false)
 }
 
 /// Discover an [`AcceptingPetriNet`] with the eST-Miner from an [`EventLog`], along with
@@ -261,16 +297,54 @@ pub(crate) fn mine_sequences(
     ctl: &Control<'_>,
     label_start_end: bool,
 ) -> Result<EstResult, EstError> {
-    config.validate()?;
-    let (filtered, dropped) = filter::filter_activity_log(labels, log, config.max_activities);
-    let log = filtered.as_ref().unwrap_or(log);
-    let n = log.activities().len() + 2;
-    let mut result = with_width!(n, W => {
-        let sequences = SequenceLog::<W>::from_activity_log(labels, log)?;
-        run(&sequences, config, ctl, label_start_end)
-    })?;
-    result.stats.filtered_activities = dropped;
-    Ok(result)
+    mine_sequences_many(
+        labels,
+        log,
+        std::slice::from_ref(config),
+        ctl,
+        label_start_end,
+    )
+    .pop()
+    .expect("one result per configuration")
+}
+
+/// [`mine_sequences`] for several configurations, sharing traversals (see
+/// [`discover_est_many`])
+pub(crate) fn mine_sequences_many(
+    labels: &[String],
+    log: &ActivityLog,
+    configs: &[EstMinerConfig],
+    ctl: &Control<'_>,
+    label_start_end: bool,
+) -> Vec<Result<EstResult, EstError>> {
+    let mut results: Vec<Option<Result<EstResult, EstError>>> =
+        configs.iter().map(|_| None).collect();
+    for group in traversal_groups(configs) {
+        // The activity filter is part of the traversal key
+        let max_activities = configs[group[0]].max_activities;
+        let (filtered, dropped) = filter::filter_activity_log(labels, log, max_activities);
+        let log = filtered.as_ref().unwrap_or(log);
+        let n = log.activities().len() + 2;
+        let group_configs: Vec<&EstMinerConfig> = group.iter().map(|&i| &configs[i]).collect();
+        let outcome = with_width!(n, W => {
+            SequenceLog::<W>::from_activity_log(labels, log)
+            .map(|sequences| run_many(&sequences, &group_configs, ctl, label_start_end))
+        });
+        let outcome = match outcome {
+            Ok(rs) => rs,
+            Err(e) => group.iter().map(|_| Err(e.clone())).collect(),
+        };
+        for (&i, mut r) in group.iter().zip(outcome) {
+            if let Ok(r) = &mut r {
+                r.stats.filtered_activities = dropped.clone();
+            }
+            results[i] = Some(r);
+        }
+    }
+    results
+        .into_iter()
+        .map(|r| r.expect("every configuration is in a group"))
+        .collect()
 }
 
 /// Run the eST-Miner on `log`
@@ -280,54 +354,188 @@ pub(crate) fn run<const W: usize, L: EstLog<W>>(
     ctl: &Control<'_>,
     label_start_end: bool,
 ) -> Result<EstResult, EstError> {
+    check(log, config)?;
+    Ok(run_shared(log, &[config], ctl, label_start_end)?
+        .pop()
+        .expect("one result per configuration"))
+}
+
+/// Run the eST-Miner on `log` for `configs` with the same [`traversal_key`], sharing one
+/// traversal between the valid ones
+fn run_many<const W: usize, L: EstLog<W>>(
+    log: &L,
+    configs: &[&EstMinerConfig],
+    ctl: &Control<'_>,
+    label_start_end: bool,
+) -> Vec<Result<EstResult, EstError>> {
+    let checks: Vec<Result<(), EstError>> = configs.iter().map(|c| check(log, c)).collect();
+    let valid: Vec<&EstMinerConfig> = configs
+        .iter()
+        .zip(&checks)
+        .filter(|(_, ch)| ch.is_ok())
+        .map(|(c, _)| *c)
+        .collect();
+    let shared = if valid.is_empty() {
+        Ok(Vec::new())
+    } else {
+        run_shared(log, &valid, ctl, label_start_end)
+    };
+    let mut shared = match shared {
+        Ok(rs) => rs.into_iter().map(Ok).collect::<Vec<_>>(),
+        Err(e) => valid.iter().map(|_| Err(e.clone())).collect(),
+    }
+    .into_iter();
+    checks
+        .into_iter()
+        .map(|ch| match ch {
+            Ok(()) => shared.next().expect("one result per valid configuration"),
+            Err(e) => Err(e),
+        })
+        .collect()
+}
+
+/// Errors of `config` on `log`
+fn check<const W: usize, L: EstLog<W>>(log: &L, config: &EstMinerConfig) -> Result<(), EstError> {
     config.validate()?;
     if config.etc.is_some() && !log.is_sequential() {
         return Err(EstError::IncompatibleOptions(
             "ETC-based composition is only available for sequential logs".to_string(),
         ));
     }
+    Ok(())
+}
+
+/// The parts of `config` that determine the traversal: configurations that agree on them get
+/// the same fitting places in the same order, and can share a traversal
+fn traversal_key(config: &EstMinerConfig) -> EstMinerConfig {
+    EstMinerConfig {
+        delta: None,
+        etc: None,
+        implicit_places: ImplicitPlaceRemoval::None,
+        merge_self_loop_places: false,
+        ..config.clone()
+    }
+}
+
+/// Group the indices of `configs` by [`traversal_key`], in order of first occurrence
+fn traversal_groups(configs: &[EstMinerConfig]) -> Vec<Vec<usize>> {
+    let mut groups: Vec<(EstMinerConfig, Vec<usize>)> = Vec::new();
+    for (i, c) in configs.iter().enumerate() {
+        let key = traversal_key(c);
+        // A uniwired traversal skips candidates depending on its own selection
+        if c.uniwired {
+            groups.push((key, vec![i]));
+            continue;
+        }
+        match groups.iter_mut().find(|(k, _)| !k.uniwired && *k == key) {
+            Some((_, g)) => g.push(i),
+            None => groups.push((key, vec![i])),
+        }
+    }
+    groups.into_iter().map(|(_, g)| g).collect()
+}
+
+/// Whether every perfectly fitting place within the limits ends up in the model (or is implied
+/// by it), which implicit place removal may rely on
+fn is_complete(config: &EstMinerConfig) -> bool {
+    config.tau >= 1.0
+        && config.delta.is_none()
+        && config.etc.is_none()
+        && !config.uniwired
+        && config.time_limit_ms.is_none()
+}
+
+/// Run the eST-Miner on `log` for valid `configs` with the same [`traversal_key`], sharing one
+/// traversal
+pub(crate) fn run_shared<const W: usize, L: EstLog<W>>(
+    log: &L,
+    configs: &[&EstMinerConfig],
+    ctl: &Control<'_>,
+    label_start_end: bool,
+) -> Result<Vec<EstResult>, EstError> {
+    let first = configs[0];
     let started = Instant::now();
-    let deadline = config
+    let deadline = first
         .time_limit_ms
         .map(|ms| started + Duration::from_millis(ms));
     let limits = TreeLimits {
-        max_depth: config.max_depth.unwrap_or(usize::MAX),
-        max_in: config.max_in.unwrap_or(usize::MAX),
-        max_out: config.max_out.unwrap_or(usize::MAX),
+        max_depth: first.max_depth.unwrap_or(usize::MAX),
+        max_in: first.max_in.unwrap_or(usize::MAX),
+        max_out: first.max_out.unwrap_or(usize::MAX),
     };
-    let interest = config.lambda.map(|lambda| Interest::new(log, lambda));
+    let interest = first.lambda.map(|lambda| Interest::new(log, lambda));
     let tree = CandidateTree::new(avg_foi_ranks(log), log.start(), log.end(), limits, interest);
-    // Every perfectly fitting place within the limits ends up in the model (or is implied by
-    // it), which implicit place removal may rely on
-    let complete = config.tau >= 1.0
-        && config.delta.is_none()
-        && config.etc.is_none()
-        && config.time_limit_ms.is_none();
 
     let dyn_log: &dyn EstLog<W> = log;
-    let mut chain: Vec<Box<dyn Composer<W> + '_>> = Vec::new();
-    if let Some(delta) = config.delta {
-        chain.push(Box::new(DeltaComposer::new(dyn_log, config.tau, delta)));
+    let mut targets = Compositions::new(configs.iter().map(|config| {
+        let mut chain: Vec<Box<dyn Composer<W> + '_>> = Vec::new();
+        if config.uniwired {
+            chain.push(Box::new(UniwiredComposer::new(log.num_activities())));
+        }
+        if let Some(delta) = config.delta {
+            chain.push(Box::new(DeltaComposer::new(dyn_log, config.tau, delta)));
+        }
+        if let Some(etc) = config.etc {
+            chain.push(Box::new(EtcComposer::new(dyn_log, etc.rho)));
+        }
+        if config.implicit_places == ImplicitPlaceRemoval::Concurrent {
+            chain.push(Box::new(ConcurrentIpr::new(
+                dyn_log,
+                is_complete(config),
+                config.parallel,
+            )));
+        }
+        (
+            Composition::new(chain),
+            config.delta.map_or(0, |d| d.extra_depth),
+        )
+    }));
+    if first.uniwired {
+        targets = targets.ordered_by(DirectlyFollows::new(log));
     }
-    if let Some(etc) = config.etc {
-        chain.push(Box::new(EtcComposer::new(dyn_log, etc.rho)));
-    }
-    if config.implicit_places == ImplicitPlaceRemoval::Concurrent {
-        chain.push(Box::new(ConcurrentIpr::new(dyn_log, complete)));
-    }
-    let mut composition = Composition::new(chain);
     let counters = Counters::default();
     let settings = SearchSettings {
-        tau: config.tau,
-        parallel: config.parallel,
+        tau: first.tau,
+        parallel: first.parallel,
         deadline,
-        extra_depth: config.delta.map_or(0, |d| d.extra_depth),
     };
-    let stop_reason = match config.expansion {
-        ExpansionStrategy::Bfs => run_bfs(log, &tree, &settings, &mut composition, &counters, ctl)?,
-        ExpansionStrategy::Dfs => run_dfs(log, &tree, &settings, &mut composition, &counters, ctl)?,
-    };
-    let search_ms = started.elapsed().as_millis() as u64;
+    match first.expansion {
+        ExpansionStrategy::Bfs => run_bfs(log, &tree, &settings, &mut targets, &counters, ctl)?,
+        ExpansionStrategy::Dfs => run_dfs(log, &tree, &settings, &mut targets, &counters, ctl)?,
+    }
+    configs
+        .iter()
+        .zip(targets.targets)
+        .map(|(config, target)| {
+            let end = target.end.expect("every search ends");
+            finish_run(
+                log,
+                config,
+                target.composition,
+                end,
+                started,
+                limits,
+                ctl,
+                label_start_end,
+            )
+        })
+        .collect()
+}
+
+/// Post-process the places of `composition` and build the result
+#[allow(clippy::too_many_arguments)]
+fn finish_run<const W: usize, L: EstLog<W>>(
+    log: &L,
+    config: &EstMinerConfig,
+    composition: Composition<'_, W>,
+    end: SearchEnd,
+    started: Instant,
+    limits: TreeLimits,
+    ctl: &Control<'_>,
+    label_start_end: bool,
+) -> Result<EstResult, EstError> {
+    let stop_reason = end.reason;
+    let search_ms = end.at.duration_since(started).as_millis() as u64;
     let precision = composition.precision();
     let counts = composition.counts;
     let composition_ms = composition.time.as_millis() as u64;
@@ -339,15 +547,27 @@ pub(crate) fn run<const W: usize, L: EstLog<W>>(
     if config.delta.is_some() {
         steps.push(Box::new(DeadActivityRemoval));
     }
+    if config.uniwired {
+        steps.push(Box::new(UniwiredSelfLoops {
+            tau: config.tau,
+            keep_replayable: config.delta.is_some(),
+        }));
+    }
     if config.merge_self_loop_places {
         steps.push(Box::new(SelfLoopMerge));
     }
     if config.implicit_places != ImplicitPlaceRemoval::None {
         steps.push(Box::new(FinalIpr));
+        #[cfg(feature = "est-lp")]
+        if config.lp_implicit_places {
+            steps.push(Box::new(postprocessing::lp_ipr::LpIpr {
+                parallel: config.parallel,
+            }));
+        }
     }
     let ctx = PostContext {
-        log: dyn_log,
-        complete: complete && stop_reason == StopReason::Exhausted,
+        log,
+        complete: is_complete(config) && stop_reason == StopReason::Exhausted,
         limits,
     };
     let model = run_pipeline(
@@ -386,14 +606,15 @@ pub(crate) fn run<const W: usize, L: EstLog<W>>(
         .map(|a| names[a as usize].clone())
         .collect();
     removed_activities.sort();
-    use std::sync::atomic::Ordering::Relaxed;
     let stats = EstStats {
         stop_reason,
-        candidates_visited: counters.visited.load(Relaxed),
-        candidates_evaluated: counters.evaluated.load(Relaxed),
-        candidates_inherited_overfed: counters.inherited_overfed.load(Relaxed),
-        interest_pruned_subtrees: tree.interest_pruned(),
-        fitting_places: counters.fitting.load(Relaxed),
+        candidates_visited: end.visited,
+        candidates_evaluated: end.evaluated,
+        candidates_inherited_overfed: end.inherited_overfed,
+        variant_replays: end.variant_replays,
+        interest_pruned_subtrees: end.interest_pruned,
+        uniwired_pruned_subtrees: end.excluded,
+        fitting_places: end.fitting,
         proposed_places: counts.proposed,
         accepted_places: counts.accepted,
         rejected_places: counts.rejected,

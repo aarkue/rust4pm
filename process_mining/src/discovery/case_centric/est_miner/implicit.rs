@@ -29,6 +29,8 @@
 
 use std::collections::{HashMap, HashSet};
 
+use rayon::prelude::*;
+
 use super::{act_set::ActSet, evaluation::evaluate_place, log::EstLog, place::Place};
 
 /// Net effect of a place: activities only producing into it, activities only consuming from it
@@ -114,14 +116,6 @@ impl<'a, const W: usize> ImplicitnessChecker<'a, W> {
         }
     }
 
-    fn perfectly_fitting(&mut self, p: &Place<W>) -> bool {
-        let log = self.log;
-        *self
-            .cache
-            .entry(*p)
-            .or_insert_with(|| evaluate_place(log, p, 1.0).fitting)
-    }
-
     /// Whether `p1` is implicit because of `p2` and some third place of `model`
     pub(crate) fn implied_by(
         &mut self,
@@ -129,39 +123,12 @@ impl<'a, const W: usize> ImplicitnessChecker<'a, W> {
         p2: &Place<W>,
         model: &PlaceIndex<W>,
     ) -> bool {
-        if p1 == p2 {
-            return false;
-        }
-        let (pos1, neg1) = net_effect(p1);
-        let (pos2, neg2) = net_effect(p2);
-        // The net effect of p3 = p1 − p2 must be -1, 0 or 1 for every activity
-        if pos1.intersects(neg2) || neg1.intersects(pos2) {
-            return false;
-        }
-        let plus3 = pos1.difference(pos2).union(neg2.difference(neg1));
-        let minus3 = neg1.difference(neg2).union(pos2.difference(pos1));
-        // Consumers of p1 that do not consume from p2 have to consume from p3
-        let cover = p1.output.difference(p2.output);
-        if plus3.is_empty() && minus3.is_empty() && cover.is_empty() {
-            // Same tokens as p2, which restricts every consumer of p1 already (p3 is empty)
-            return true;
-        }
-        if model
-            .with_effect(&(plus3, minus3))
-            .iter()
-            .any(|q| q != p1 && cover.is_subset(q.output))
-        {
-            return true;
-        }
-        // The paper's guarantee: a strictly smaller, perfectly fitting p3 will be found
-        if self.complete && p2.input.is_subset(p1.input) && p2.output.is_subset(p1.output) {
-            let p3 = Place::new(
-                p1.input.difference(p2.input),
-                p1.output.difference(p2.output),
-            );
-            return p3.is_valid() && self.perfectly_fitting(&p3);
-        }
-        false
+        let (log, cache) = (self.log, &mut self.cache);
+        implied(p1, p2, model, self.complete, &mut |p3| {
+            *cache
+                .entry(*p3)
+                .or_insert_with(|| evaluate_place(log, p3, 1.0).fitting)
+        })
     }
 
     /// Whether `p1` is implicit with respect to the places of `model` (which may contain `p1`)
@@ -171,6 +138,94 @@ impl<'a, const W: usize> ImplicitnessChecker<'a, W> {
             .iter()
             .any(|p2| p2 != p1 && model.contains(p2) && self.implied_by(p1, p2, model))
     }
+
+    /// For each of `places`, whether it is implicit with respect to `model`, decided in parallel
+    /// (if `parallel`)
+    ///
+    /// Implicitness only depends on `model` through the places it contains, and removing places
+    /// never makes a place implicit. So a place that is not implicit here is not implicit in any
+    /// part of `model` either, and removals decided one at a time only need to recheck the
+    /// flagged places.
+    pub(crate) fn implicit_in(
+        &mut self,
+        places: &[Place<W>],
+        model: &PlaceIndex<W>,
+        parallel: bool,
+    ) -> Vec<bool> {
+        let (log, cache, complete) = (self.log, &self.cache, self.complete);
+        // The cache is only read here; new replays are returned and added afterwards
+        let check = |p1: &Place<W>| {
+            let mut fresh = Vec::new();
+            let mut fits = |p3: &Place<W>| {
+                cache.get(p3).copied().unwrap_or_else(|| {
+                    let f = evaluate_place(log, p3, 1.0).fitting;
+                    fresh.push((*p3, f));
+                    f
+                })
+            };
+            let implicit = model
+                .places()
+                .iter()
+                .any(|p2| p2 != p1 && implied(p1, p2, model, complete, &mut fits));
+            (implicit, fresh)
+        };
+        let results: Vec<(bool, Vec<(Place<W>, bool)>)> = if parallel && places.len() > 1 {
+            places.par_iter().map(check).collect()
+        } else {
+            places.iter().map(check).collect()
+        };
+        results
+            .into_iter()
+            .map(|(implicit, fresh)| {
+                self.cache.extend(fresh);
+                implicit
+            })
+            .collect()
+    }
+}
+
+/// Whether `p1` is implicit because of `p2` and some third place of `model`; `fits` tells
+/// whether a place fits the log perfectly (only asked if `complete`)
+fn implied<const W: usize>(
+    p1: &Place<W>,
+    p2: &Place<W>,
+    model: &PlaceIndex<W>,
+    complete: bool,
+    fits: &mut impl FnMut(&Place<W>) -> bool,
+) -> bool {
+    if p1 == p2 {
+        return false;
+    }
+    let (pos1, neg1) = net_effect(p1);
+    let (pos2, neg2) = net_effect(p2);
+    // The net effect of p3 = p1 − p2 must be -1, 0 or 1 for every activity
+    if pos1.intersects(neg2) || neg1.intersects(pos2) {
+        return false;
+    }
+    let plus3 = pos1.difference(pos2).union(neg2.difference(neg1));
+    let minus3 = neg1.difference(neg2).union(pos2.difference(pos1));
+    // Consumers of p1 that do not consume from p2 have to consume from p3
+    let cover = p1.output.difference(p2.output);
+    if plus3.is_empty() && minus3.is_empty() && cover.is_empty() {
+        // Same tokens as p2, which restricts every consumer of p1 already (p3 is empty)
+        return true;
+    }
+    if model
+        .with_effect(&(plus3, minus3))
+        .iter()
+        .any(|q| q != p1 && cover.is_subset(q.output))
+    {
+        return true;
+    }
+    // The paper's guarantee: a strictly smaller, perfectly fitting p3 will be found
+    if complete && p2.input.is_subset(p1.input) && p2.output.is_subset(p1.output) {
+        let p3 = Place::new(
+            p1.input.difference(p2.input),
+            p1.output.difference(p2.output),
+        );
+        return p3.is_valid() && fits(&p3);
+    }
+    false
 }
 
 #[cfg(test)]
@@ -223,6 +278,38 @@ mod tests {
         assert!(checker.is_implicit(&loop_place, &PlaceIndex::new([loop_place, ab, be])));
         // ... but not by (a|e) and a pure self-loop: b would need a token in (a|e)
         assert!(!checker.is_implicit(&loop_place, &PlaceIndex::new([loop_place, ae])));
+    }
+
+    #[test]
+    fn checking_many_places_agrees_with_one_at_a_time() {
+        let log = seq_log(&["a", "b", "c", "e"], &[("a b e", 2), ("a c b e", 1)]);
+        let names = log.activities().to_vec();
+        let p = |i: &[&str], o: &[&str]| Place::new(set(&names, i), set(&names, o));
+        let places = [
+            p(&["a"], &["e"]),
+            p(&["a"], &["b"]),
+            p(&["b"], &["e"]),
+            p(&["a", "b"], &["b", "e"]),
+            p(&["a", "c"], &["b", "e"]),
+            p(&["a"], &["b", "c"]),
+            p(&["c"], &["b"]),
+        ];
+        let model = PlaceIndex::new(places);
+        for complete in [false, true] {
+            for parallel in [false, true] {
+                let mut checker = ImplicitnessChecker::new(&log, complete);
+                let many = checker.implicit_in(&places, &model, parallel);
+                let mut fresh = ImplicitnessChecker::new(&log, complete);
+                let one: Vec<bool> = places
+                    .iter()
+                    .map(|q| fresh.is_implicit(q, &model))
+                    .collect();
+                assert_eq!(many, one, "complete: {complete}, parallel: {parallel}");
+                assert!(one.iter().any(|&x| x));
+                // The replays of the parallel check are cached
+                assert_eq!(checker.cache.len(), fresh.cache.len());
+            }
+        }
     }
 
     #[test]

@@ -1,7 +1,7 @@
 //! The complete candidate tree and its subtree-monotone constraints
 //!
-//! Every candidate place `(I|O)` with `I ⊆ A \ {■}`, `O ⊆ A \ {▶}`, both non-empty, is in
-//! exactly one tree, rooted in a base root with `|I| = |O| = 1` (Mannel & van der Aalst, 2019,
+//! Eery candidate place `(I|O)` with `I ⊆ A \ {■}`, `O ⊆ A \ {▶}`, both non-empty, is in
+//! exactly one tree, rooted in a base root with `|I| = |O| = 1` (Mannel & an der Aalst, 2019,
 //! Def. 6, Lemma 2). A node has
 //! - *postset (blue) children* `(I | O ∪ {a})` for every `a` above all of `O` in `>_o`, and,
 //! - only if `|O| = 1`, *preset (red) children* `(I ∪ {a} | O)` for every `a` above all of `I`
@@ -170,11 +170,27 @@ impl CandidateTree {
             && self.postset_extensions(node).next().is_some()
     }
 
+    /// Whether `node` may have children given its status: `false` only if [`Self::children`]
+    /// certainly returns none (used to keep only expandable nodes between levels)
+    pub(crate) fn may_have_children<const W: usize>(
+        &self,
+        node: &Node<W>,
+        status: &NodeStatus,
+    ) -> bool {
+        let place = &node.place;
+        if place.depth() >= self.limits.max_depth {
+            return false;
+        }
+        let postset = !status.underfed && place.output.len() < self.limits.max_out;
+        let preset = place.output.len() == 1 && place.input.len() < self.limits.max_in;
+        postset || preset
+    }
+
     /// The admissible children of `node`, given its status, postset children first
     pub(crate) fn children<const W: usize>(
         &self,
         node: &Node<W>,
-        status: NodeStatus,
+        status: &NodeStatus,
     ) -> Vec<Node<W>> {
         let mut out = Vec::new();
         let depth = node.place.depth();
@@ -242,7 +258,7 @@ mod tests {
         let mut stack: Vec<Node<2>> = tree.roots().into_iter().rev().collect();
         while let Some(n) = stack.pop() {
             out.push(n.place);
-            let mut ch = tree.children(&n, NodeStatus::default());
+            let mut ch = tree.children(&n, &NodeStatus::default());
             ch.reverse();
             stack.extend(ch);
         }
@@ -289,7 +305,7 @@ mod tests {
     fn postset_children_come_first() {
         let (tree, _) = tree_for(TreeLimits::NONE);
         for root in tree.roots::<2>() {
-            let ch = tree.children(&root, NodeStatus::default());
+            let ch = tree.children(&root, &NodeStatus::default());
             let first_preset = ch
                 .iter()
                 .position(|c| c.place.output == root.place.output)

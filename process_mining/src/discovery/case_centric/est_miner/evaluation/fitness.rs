@@ -14,7 +14,11 @@
 //! activity of the place, or a given activity), so evaluation can stop as soon as the place
 //! cannot be fitting anymore and the statuses needed for pruning are known.
 
-use super::super::{act_set::Act, log::EstLog, place::Place};
+use super::super::{
+    act_set::Act,
+    log::{EstLog, VariantReplay},
+    place::Place,
+};
 
 /// Places with at most this many activities keep their per-activity counters on the stack
 const SMALL: usize = 32;
@@ -50,6 +54,8 @@ pub(crate) struct PlaceEvaluation {
     pub(crate) fitness: f64,
     /// The variants the place cannot replay, ascending; only kept for fitting places
     pub(crate) unfitting_variants: Vec<u32>,
+    /// Variants replayed
+    pub(crate) replayed: u32,
     /// Number of traces the place can replay (complete for fitting places)
     pub(crate) fitting_traces: u64,
 }
@@ -84,7 +90,18 @@ pub(crate) fn evaluate_place<const W: usize, L: EstLog<W> + ?Sized>(
     place: &Place<W>,
     tau: f64,
 ) -> PlaceEvaluation {
-    evaluate(log, place, tau, true)
+    evaluate(log, place, tau, true, |v| log.replay(v, place))
+}
+
+/// Like [`evaluate_place`], but replaying variant `v` with `replay(v)`, which must agree with
+/// [`EstLog::replay`]; it is called with ascending variants
+pub(crate) fn evaluate_place_with<const W: usize, L: EstLog<W> + ?Sized>(
+    log: &L,
+    place: &Place<W>,
+    tau: f64,
+    replay: impl FnMut(usize) -> VariantReplay,
+) -> PlaceEvaluation {
+    evaluate(log, place, tau, true, replay)
 }
 
 /// Like [`evaluate_place`], but always replays all variants
@@ -94,7 +111,7 @@ pub(crate) fn evaluate_place_exact<const W: usize, L: EstLog<W> + ?Sized>(
     place: &Place<W>,
     tau: f64,
 ) -> PlaceEvaluation {
-    evaluate(log, place, tau, false)
+    evaluate(log, place, tau, false, |v| log.replay(v, place))
 }
 
 fn evaluate<const W: usize, L: EstLog<W> + ?Sized>(
@@ -102,6 +119,7 @@ fn evaluate<const W: usize, L: EstLog<W> + ?Sized>(
     place: &Place<W>,
     tau: f64,
     early_exit: bool,
+    mut replay: impl FnMut(usize) -> VariantReplay,
 ) -> PlaceEvaluation {
     let acts = place.activities();
     let freq = log.trace_frequencies();
@@ -141,6 +159,7 @@ fn evaluate<const W: usize, L: EstLog<W> + ?Sized>(
         &mut per_act_heap
     };
     let mut unfitting_variants: Vec<u32> = Vec::new();
+    let mut replayed = 0u32;
     let mut fitting_traces = 0;
     let need_overfed = place.output.len() == 1;
     let mut stopped = false;
@@ -150,7 +169,8 @@ fn evaluate<const W: usize, L: EstLog<W> + ?Sized>(
             fitting_traces += w;
             continue;
         }
-        let r = log.replay(v, place);
+        replayed += 1;
+        let r = replay(v);
         if r.fitting() {
             fitting_traces += w;
             continue;
@@ -198,6 +218,7 @@ fn evaluate<const W: usize, L: EstLog<W> + ?Sized>(
         fitness,
         unfitting_variants,
         fitting_traces,
+        replayed,
     }
 }
 

@@ -131,6 +131,11 @@ pub(crate) trait Composer<const W: usize>: Send {
     fn take_deferred(&mut self) -> Vec<Candidate<W>> {
         Vec::new()
     }
+    /// Whether this composer would reject `place` and every place below it in the candidate
+    /// tree, given the current places (the traversal then skips them)
+    fn excludes(&self, _place: &Place<W>) -> bool {
+        false
+    }
     /// Whether the search should stop (e.g., because the model is precise enough)
     fn should_stop(&self) -> bool {
         false
@@ -241,6 +246,11 @@ impl<'a, const W: usize> Composition<'a, W> {
                 }
             }
         }
+    }
+
+    /// Whether a composer would reject `place` and every place below it in the candidate tree
+    pub(crate) fn excludes(&self, place: &Place<W>) -> bool {
+        self.chain.iter().any(|c| c.excludes(place))
     }
 
     /// Whether a composer asks to stop the search
