@@ -1,5 +1,10 @@
 # Changelog
 
+## Unreleased
+- eST-Miner (`discovery::case_centric::est_miner`, binding `discover_est_net`): discovers Petri nets by traversing the tree of all candidate places with token-based replay and monotonicity pruning (Mannel & van der Aalst). Breadth- or depth-first traversal with average first occurrence index orderings, noise threshold `tau` with combined fitness, limits on the place size, sigmoid delta place selection, ETC-precision guided composition, uniwired nets (`uniwired`), replay-based implicit place removal (plus structural removal by linear programming with the new `est-lp` feature, using `microlp`), self-loop place merging, parallel place evaluation and implicitness rechecks with identical results, incremental replay of child places on their parent's events, λ-interest pruning (eventually-follows based), filtering to the most frequent activities, logs with up to 1022 activities, a soft time limit, run statistics (`discover_est`), shared traversals for several configurations (`discover_est_many`), projection discovery replacing self-looping places by subnets with silent transitions (`discover_est_projection`, binding `discover_est_projection_net`), and a classifier-based entry point (`discover_est_from_log`)
+- eST² Miner (`discover_est2`, binding `discover_est2_net`): the eST-Miner on partially ordered traces, evaluating places by firing labeled partial orders
+- `PartialOrderActivityProjection` aggregates isomorphic labeled partial orders (`Lpo`), and `PartialOrderEventLog::from_event_log` builds partially ordered traces from timestamps or start/complete lifecycle transitions. `PartialOrderEventLog::traces` gives access to the traces
+
 ## 0.7.1
 - `OcpnDiscoveryOptions` default to `IMf` at `0.2`, like the other discovery bindings (instead plain IM)
 - Binding argument schemas state the `#[bind(default)]` value as `default`

@@ -51,6 +51,12 @@
 //! The search can be stopped early with a soft time limit; the places found so far are then
 //! post-processed and returned.
 //!
+//! # Projection discovery
+//! [`discover_est_projection`] replaces self-looping ("flower") places of a perfectly fitting
+//! eST net by more precise subnets with silent transitions, discovered with the eST-Miner on the
+//! place's projection of the log (Rennert, Mannel & van der Aalst), preserving fitness and
+//! precision.
+//!
 //! [`discover_est_many`] mines a log with several configurations at once: configurations that
 //! only differ in how places are selected (e.g., a sweep over delta values) share one traversal
 //! of the candidate tree, with the same results as separate runs.
@@ -128,6 +134,7 @@ mod log;
 mod net_builder;
 mod place;
 mod postprocessing;
+pub mod projection;
 mod proposal;
 mod stats;
 #[cfg(test)]
@@ -137,6 +144,10 @@ mod uniwired;
 pub use config::{
     EstError, EstMinerConfig, EtcComposerConfig, ExpansionStrategy, ImplicitPlaceRemoval,
     SigmoidDelta,
+};
+pub use projection::{
+    discover_est_projection, discover_est_projection_net, ProjectionOptions, ProjectionResult,
+    ReplacedPlace,
 };
 pub use stats::{EstStats, StopReason};
 
