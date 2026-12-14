@@ -2289,7 +2289,6 @@ version = "1.10501.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "12096c1694924782b3fe21e790630b77bacb4fcb7ad9d7ee0fec626f985bf248"
 dependencies = [
- "cc",
  "flate2",
  "pkg-config",
  "reqwest",
@@ -3759,16 +3758,6 @@ name = "r-efi"
 version = "6.0.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "f8dcc9c7d52a811697d2151c701e0d08956f92b0e24136cf4cf27b57a6a0d9bf"
-
-[[package]]
-name = "r4pm"
-version = "0.7.1"
-dependencies = [
- "anstyle",
- "process_mining",
- "serde",
- "serde_json",
-]
 
 [[package]]
 name = "radium"

@@ -16,10 +16,8 @@ jobs:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
       - uses: taiki-e/install-action@cargo-hack
-      # `ocel-duckdb` and `extraction-dbcon-duckdb` link an installed libduckdb, which their
-      # `-bundled` variants (checked here) build instead.
       - name: Check each feature on its own
-        run: cargo hack check -p process_mining --lib --each-feature --no-dev-deps --exclude-features all,ocel-duckdb,extraction-dbcon-duckdb
+        run: cargo hack check -p process_mining --lib --each-feature --no-dev-deps --exclude-features all
         env:
           RUSTFLAGS: -D warnings
 
@@ -41,9 +39,9 @@ jobs:
       # `extraction-dbcon-postgres` and `dataframes` need a newer Rust (see `rust-version` in
       # process_mining/Cargo.toml).
       - name: Check with Rust 1.89
-        run: cargo check -p process_mining --features ocel-sqlite,ocel-duckdb-bundled,extraction-dbcon,ocel-bundle-parquet,log-splitting,token-based-replay,bindings,visualization
+        run: cargo check -p process_mining --features ocel-sqlite,ocel-duckdb,extraction-dbcon,ocel-bundle-parquet,log-splitting,token-based-replay,bindings,visualization
       - name: Check r4pm with Rust 1.89
-        run: cargo check -p r4pm
+        run: cargo check --manifest-path r4pm/Cargo.toml
 
   cargo-deny:
     runs-on: ubuntu-latest

@@ -64,7 +64,8 @@ This folder contains example usages of the `process_mining` crate.
   cargo run --release --example ocel_stream_to_duckdb --features ocel-duckdb -- <src> <out.duckdb>
   ```
 
-  `ocel-duckdb` links against an installed `libduckdb`. Without one, use `--features ocel-duckdb-bundled`, which compiles DuckDB from source.
+  `ocel-duckdb` links `libduckdb` dynamically.
+  In this repository, `.cargo/config.toml` sets `DUCKDB_DOWNLOAD_LIB`, so the build downloads a prebuilt one matching the `duckdb` crate.
 
 - **`oc_declare.rs`**: Imports an OCEL and discovers OC-DECLARE constraints with the default options.
   ```bash

@@ -1,0 +1,6 @@
+[env]
+# `ocel-duckdb` and `extraction-dbcon-duckdb` link libduckdb dynamically.
+# In particular, they fetch the prebuilt one matching the `duckdb` crate into
+# target/duckdb-download, so no installed libduckdb is needed.
+# This option is ignored where DuckDB is bundled (r4pm) or `DUCKDB_LIB_DIR` is set.
+DUCKDB_DOWNLOAD_LIB = "1"

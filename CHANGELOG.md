@@ -1,5 +1,10 @@
 # Changelog
 
+## Unreleased
+
+### Breaking changes
+- Removed the `ocel-duckdb-bundled` and `extraction-dbcon-duckdb-bundled` features. Instead of using them, `ocel-duckdb` and `extraction-dbcon-duckdb` link `libduckdb` dynamically. To bundle DuckDB, add `duckdb = { version = "1", features = ["bundled"] }` to the consuming binary crate.
+
 ## 0.7.1
 - `OcpnDiscoveryOptions` default to `IMf` at `0.2`, like the other discovery bindings (instead plain IM)
 - Binding argument schemas state the `#[bind(default)]` value as `default`

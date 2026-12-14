@@ -9,8 +9,16 @@ repository = "https://github.com/aarkue/rust4pm"
 rust-version = "1.89"
 
 [dependencies]
-process_mining = { version = "0.7.1", path = "../process_mining", features = ["bindings", "ocel-sqlite", "ocel-duckdb-bundled"] }
+process_mining = { version = "0.7.1", path = "../process_mining", features = ["bindings", "ocel-sqlite", "ocel-duckdb"] }
+# Not used directly: statically links DuckDB, so the installed CLI needs no libduckdb.
+duckdb = { version = "1.2.1", features = ["bundled"] }
 serde_json = "1.0.105"
 serde = { version = "1.0.188", features = ["derive"] }
 anstyle = "1.0.13"
 
+# Own workspace, outside the root one to prevent pulling in the DuckDB compilation everywhere.
+[workspace]
+
+[profile.dev.package.libduckdb-sys]
+debug = false
+opt-level = 2
